@@ -72,6 +72,14 @@ rdma_device *rdma_open_device(void);
 /* Open the named device returned by rdma_list_devices(). */
 rdma_device *rdma_open_device_by_name(const char *name);
 void         rdma_close_device(rdma_device *dev);
+/* Driver liveness. The shim watches the driver service and fences the device
+ * by itself when it terminates (DEXT crash, upgrade, card unplugged): UAR
+ * windows are swapped for ordinary memory so no store reaches a dead BAR, and
+ * every post returns -ENODEV. A client that sees -ENODEV or alive == 0 must
+ * close the device and open a new one. rdma_device_fence() applies the same
+ * fence on demand and is idempotent. */
+int          rdma_device_alive(const rdma_device *dev);
+void         rdma_device_fence(rdma_device *dev);
 
 /* Per-client UAR/DB mappings. Direct SQ/RQ/CQ is capability-driven and on by
  * default; MELONDMA_DIRECT_UAR=0 or MELONDMA_DIRECT_CQ=0 is the diagnostic
@@ -162,6 +170,51 @@ int  rdma_query_hca_clock(rdma_device *dev, struct rdma_hca_clock *clock);
 int  rdma_query_q_counters(rdma_device *dev, uint32_t counter_set_id,
                            int clear, struct rdma_q_counters *counters);
 
+/* Link state from the port-change events. IN_DOUBT means firmware reported
+ * the port down and it has not come back: nothing has been invalidated. Keep
+ * MRs registered and QPs as they are; an RC QP survives an outage shorter
+ * than its retry budget and otherwise completes with RETRY_EXC and needs
+ * RESET -> RTS, not new registrations. On this card the budget is not the
+ * spec's 4.096 us * 2^timeout per try: the firmware's ACK timer has a floor,
+ * so timeout 10 and 14 both give RETRY_EXC after ~15.4 s at retry_cnt 7, and
+ * ~2.7 s at retry_cnt 1 (measured 2026-10-20, loopback, peer never answering).
+ * The driver
+ * posts an async PORT_ERR on the way down and PORT_ACTIVE on the way up.
+ * Returns -ENOTSUP on a DEXT that predates it. */
+enum { RDMA_LINK_UNKNOWN = 0, RDMA_LINK_UP = 1, RDMA_LINK_IN_DOUBT = 2 };
+struct rdma_link_state {
+    uint32_t port;
+    uint32_t state;              /* RDMA_LINK_* */
+    uint64_t down_events, up_events;
+    uint64_t down_since_ns;      /* CLOCK_UPTIME_RAW; 0 when up */
+    uint64_t last_outage_ns, longest_outage_ns, last_change_ns;
+};
+int  rdma_query_link_state(rdma_device *dev, struct rdma_link_state *link);
+
+/* ASIC temperature (MTMP sensor 0), milli-degrees Celsius. max_milli_c is the
+ * peak since the driver enabled max tracking at bring-up. Crossing
+ * threshold_hi raises a firmware TEMP_WARN event (re-armed below threshold_lo);
+ * the driver logs each one and counts it here. No diagnostic entitlement is
+ * needed. Returns -ENOTSUP on a DEXT that predates it. */
+enum {
+    RDMA_TEMP_MAX_TRACKING     = 1u << 0,
+    RDMA_TEMP_EVENTS_ON        = 1u << 1,
+    RDMA_TEMP_EVENT_SUBSCRIBED = 1u << 2,
+};
+struct rdma_temperature {
+    uint32_t sensor_count;
+    uint32_t flags;               /* RDMA_TEMP_* */
+    int32_t  temp_milli_c;
+    int32_t  max_milli_c;
+    int32_t  threshold_hi_milli_c;
+    int32_t  threshold_lo_milli_c;
+    uint64_t warn_events;
+    uint64_t last_warn_ns;        /* CLOCK_UPTIME_RAW, 0 = never */
+    uint64_t warn_sensors;
+    char     name[9];
+};
+int  rdma_query_temperature(rdma_device *dev, struct rdma_temperature *t);
+
 struct rdma_port_attr {
     uint8_t  link_layer;        /* 1=IB 2=Ethernet */
     uint8_t  port_state;        /* 0=down 1=up */
@@ -174,7 +227,11 @@ struct rdma_port_attr {
     uint8_t  pfc_tx_mask;       /* per-priority PFC tx enable (PFCC pfctx) */
     uint8_t  pfc_rx_mask;       /* PFCC pfcrx */
     uint8_t  pfc_prio_mask;     /* PFCC prio_mask_tx | prio_mask_rx */
-    uint8_t  rsvd[3];
+    /* Largest path MTU (1=256 .. 5=4096) whose RoCE frame fits the port's
+     * Ethernet MTU; 0 from a DEXT that predates it. A QP at a larger path
+     * MTU is refused at INIT->RTR. */
+    uint8_t  active_mtu;
+    uint8_t  rsvd[2];
     uint16_t gid_tbl_len;
     uint16_t pkey_tbl_len;
 };
@@ -468,6 +525,13 @@ struct rdma_runtime_status {
     uint64_t quarantine_bytes, quarantine_objects;
     uint64_t irq_completion_eqes, timer_completion_eqes, last_completion_irq_ns;
     uint32_t quarantined, bme_fenced, completion_eq_ready, completion_irq_proven;
+    uint32_t quarantine_reason;      /* four-character code, 0 = never */
+    uint32_t last_cmd_timeout_opcode;
+    uint32_t page_requests_seen;
+    uint32_t pages_granted;
+    uint32_t last_mr_failure;   /* stage << 24 | kern_return */
+    uint32_t rsvd1;
+    uint64_t quarantine_at_ns;
 };
 int rdma_query_runtime(rdma_device *dev, struct rdma_runtime_status *status);
 
@@ -671,7 +735,8 @@ int  rdma_query_gid(rdma_device *dev, uint32_t gid_index,
                     struct rdma_gid_attr *attr);
 
 /* ---- memory registration ---- */
-struct rdma_mr_attr_resp { uint32_t mr_handle; uint32_t lkey; uint32_t rkey; };
+struct rdma_mr_attr_resp { uint32_t mr_handle; uint32_t lkey; uint32_t rkey;
+                           uint32_t page_shift; /* 12 = 4 KiB, 21 = 2 MiB */ };
 struct rdma_mr *rdma_reg_mr(rdma_pd *pd, void *addr, uint64_t length,
                              uint32_t access_flags,
                              struct rdma_mr_attr_resp *out);
@@ -682,9 +747,18 @@ struct rdma_mr *rdma_reg_mr(rdma_pd *pd, void *addr, uint64_t length,
 #define RDMA_MAX_INDIRECT_MR_CHILDREN 240
 /* Chunk boundary for the *fallback* indirect composition in verbs_compat.c.
  * The DEXT itself now coalesces a contiguous IOVA onto coarse MTT pages
- * (2 MiB), so a single rdma_reg_mr handles large buffers directly; this
- * 480 x 4 KiB bound only still matters when the IOVA is not contiguous. */
-#define RDMA_MAX_DIRECT_MR_BYTES (480u * 4096u)
+ * (2 MiB), so a single rdma_reg_mr handles large buffers directly; this bound
+ * only matters when the IOVA is not contiguous and every page has to be listed
+ * at 4 KiB. What a child may cover is what one mkey can hold, and that is no
+ * longer the CREATE_MKEY mailbox: large registrations go through a host MTT
+ * published by a UMR, whose xlt_octowords field is 16 bits wide — 65,535
+ * octwords, 131,070 entries, 511.99 MiB. Measured on the bench, 504 MiB
+ * registers and passes a byte-verified loopback write while 512 MiB is refused
+ * (stage=mtt_octwords). 384 MiB keeps a margin under that and lets 240
+ * children describe 90 GiB; verbs_compat halves the chunk if the driver
+ * refuses one anyway. Lifting it further means chunking the MTT across several
+ * UMRs with xlt_offset, the way Linux's _mlx5r_umr_update_mr_pas does. */
+#define RDMA_MAX_DIRECT_MR_BYTES (384u * 1024u * 1024u)
 struct rdma_mr *rdma_reg_mr_indirect(rdma_pd *pd, struct rdma_mr *const *children,
                                      uint32_t child_count, uint64_t addr,
                                      uint64_t length, uint32_t access_flags,
@@ -836,6 +910,113 @@ int  rdma_query_gid_table(rdma_device *dev,
                           uint32_t capacity, uint32_t *count,
                           uint32_t *table_size);
 int  rdma_arm_cq(rdma_cq *cq, int solicited_only);
+
+/* ---- per-work-request tracing ----
+ *
+ * Off by default and free when off: one predicted branch per post and per
+ * decoded CQE. MELONDMA_TRACE_WR=1 turns it on for every QP the process
+ * creates and prints each QP's summary to stderr when the QP is destroyed or
+ * the device closed, so an unmodified consumer can be traced from the
+ * environment alone. rdma_qp_trace_enable() does the same for one QP.
+ *
+ * Three intervals per completion, each in its own histogram per operation
+ * class:
+ *   POST_TO_POLL  host clock, post call to the poll that returned the CQE;
+ *                 what the application waited.
+ *   POST_TO_HW    post to the timestamp the card wrote into the CQE; the
+ *                 part spent in the NIC and on the wire.
+ *   HW_TO_POLL    CQE timestamp to the poll that found it; the part spent
+ *                 waiting for the application to look.
+ * The last two need the card's clock on the host's time base. The shim keeps
+ * that mapping itself from rdma_query_hca_clock samples taken every 200 ms on
+ * a background queue while any QP is traced, never on the poll path. They
+ * stay empty if the card writes no timestamp, which hw_missing then counts.
+ *
+ * Only completions decoded in userspace are traced, which is every completion
+ * of a trusted fast-path QP. A signaled WR that reclaims unsignaled ones
+ * before it is one completion, as the hardware reports it. */
+enum rdma_trace_class {
+    RDMA_TRACE_SEND   = 0,   /* SEND, SEND_IMM, SEND_INV */
+    RDMA_TRACE_WRITE  = 1,   /* RDMA_WRITE, RDMA_WRITE_IMM */
+    RDMA_TRACE_READ   = 2,
+    RDMA_TRACE_ATOMIC = 3,
+    RDMA_TRACE_RECV   = 4,   /* post_recv to its completion: buffer residency */
+    RDMA_TRACE_CLASSES
+};
+enum rdma_trace_metric {
+    RDMA_TRACE_POST_TO_POLL = 0,
+    RDMA_TRACE_POST_TO_HW   = 1,
+    RDMA_TRACE_HW_TO_POLL   = 2,
+    RDMA_TRACE_METRICS
+};
+struct rdma_trace_summary {
+    uint64_t count;
+    uint64_t min_ns, p50_ns, p90_ns, p99_ns, p999_ns, max_ns, mean_ns;
+    uint64_t hw_missing;   /* QP-wide: CQEs with a zero timestamp */
+    uint64_t clock_skew;   /* QP-wide: hardware time outside post..poll */
+};
+/* One decoded completion, handed to a sink installed with
+ * rdma_trace_set_sink. Times are host CLOCK_UPTIME_RAW nanoseconds; hw_ns is
+ * zero when the card wrote no timestamp or no calibration exists yet. The
+ * sink runs on the polling thread inside rdma_poll_cq and must not post or
+ * poll on the same queues. */
+struct rdma_trace_event {
+    uint64_t wr_id;
+    uint32_t qp_num;     /* firmware QPN */
+    uint32_t cls;        /* rdma_trace_class */
+    uint32_t status;     /* rdma_wc_status */
+    uint32_t byte_len;
+    uint64_t post_ns;
+    uint64_t hw_ns;
+    uint64_t poll_ns;
+    uint64_t hw_ticks;   /* raw CQE timestamp */
+};
+typedef void (*rdma_trace_sink)(void *ctx, const struct rdma_trace_event *ev);
+
+/* Disabling frees the QP's trace state: no post or poll on that QP may run
+ * concurrently with rdma_qp_trace_enable(qp, 0). */
+int  rdma_qp_trace_enable(rdma_qp *qp, int enable);
+int  rdma_qp_trace_summary(rdma_qp *qp, uint32_t cls, uint32_t metric,
+                           struct rdma_trace_summary *out);
+void rdma_qp_trace_reset(rdma_qp *qp);
+void rdma_trace_set_sink(rdma_device *dev, rdma_trace_sink sink, void *ctx);
+/* Print every traced QP of this device to stderr. */
+void rdma_trace_report(rdma_device *dev);
+
+/* ---- control-class queue pairs ----
+ *
+ * A latency-critical message that shares a send queue with bulk transfers
+ * waits behind every byte queued ahead of it: an RC send queue is one FIFO
+ * and its retransmission is go-back-N. The fix is a separate QP (and CQ) for
+ * control traffic; this marks one so it cannot silently become a bulk queue.
+ * A WR whose payload exceeds max_bytes is refused with -EMSGSIZE and counted.
+ * max_bytes 0 clears the mark. */
+#define RDMA_CONTROL_DEFAULT_MAX_BYTES 4096u
+int      rdma_qp_set_control(rdma_qp *qp, uint32_t max_bytes);
+uint64_t rdma_qp_control_refused(const rdma_qp *qp);
+
+/* ---- completion-queue credits ----
+ *
+ * A CQ cannot overflow if the work requests that may complete into it never
+ * outnumber its entries: in_flight <= capacity <= depth (dmaplane, §6.1).
+ * attached is the static side, the summed SQ and RQ capacity of every QP
+ * that completes into this CQ; overcommitted is set while it exceeds depth.
+ * MELONDMA_CQ_CREDITS=observe additionally tracks how many WQEs are
+ * outstanding against the CQ and their high-water mark; =strict also refuses
+ * a post that would take outstanding past depth (-EAGAIN, counted in stalls)
+ * and refuses to create a QP that would overcommit a CQ. Outstanding counts
+ * WQEs rather than signaled WQEs because a QP that errors flushes every one
+ * of them into the CQ. */
+struct rdma_cq_credit_stats {
+    uint32_t depth;
+    uint32_t attached;
+    uint32_t overcommitted;
+    uint32_t mode;           /* 0 off, 1 observe, 2 strict */
+    uint64_t outstanding;
+    uint64_t high_water;
+    uint64_t stalls;
+};
+int  rdma_cq_credit_query(rdma_cq *cq, struct rdma_cq_credit_stats *out);
 
 /* Advance a QP's completion tails after a userspace direct-CQ decode. */
 int  rdma_sync_qp_tails(rdma_qp *qp, uint64_t sq_tail, uint64_t rq_tail);

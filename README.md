@@ -17,8 +17,8 @@ data path runs inside a PCI DriverKit extension that owns the ConnectX HCA.
  ┌──────────────────────┐                    ┌──────────────────────────────┐
  │  libibverbs_compat   │  (verbs API)       │                              │
  │       +              │──────────────────▶│  MlxRDMA.dext (PCIDriverKit) │
- │    librdma_shim      │   IOUserClient     │   RoCEv2 RC data path on     │
- └──────────────────────┘                    │   ConnectX HCA (15b3:1015)   │
+ │    librdma_shim      │   IOUserClient     │   RoCEv2 data path on        │
+ └──────────────────────┘                    │   ConnectX-4 Lx / 5 / 5 Ex   │
                                              └──────────────────────────────┘
 ```
 
@@ -47,16 +47,22 @@ symbols real consumers need, including a real `ibv_qp_to_qp_ex`.
 
 ## Honest current status
 
-* **Current tree (post-v0.3.0)** — on top of MSI-X delivery, SRQ (RMP) and UD
-  QPs, and the full 44-symbol verbs export, the tree adds UC QPs,
-  SEND_WITH_INV (`IBV_WR_SEND_WITH_INV` / `ibv_wr_send_inv` → `WC_WITH_INV`),
-  cross-machine UD/SRQ peer tests PASS, port link control (PAOS/PTYS/PFCC),
-  Apple-parity capability/PTYS/PFCC decode, per-client UAR and doorbell pools,
-  and multiple completion queues. See `CHANGELOG.md` for the full record.
+* **Current tree (v0.8.0, DEXT 0.603)** — adds **ConnectX-5 (`15b3:1017`) and
+  ConnectX-5 Ex (`15b3:1019`)** support (live-verified on a dual-port
+  ConnectX-5 Ex `MCX516A-CDAT` over USB4 40 Gb/s / PCIe Gen4 x4: 27.6 Gbit/s
+  unidirectional RDMA WRITE/READ, 34.79 Gbit/s full-duplex across 4 QPs,
+  4.00 µs 64B inline WRITE, 4.96 µs 64B loopback RTT, 52+ GB verified with
+  0 errors). Also brings host-MTT + per-client UMR QP registration (504 MiB
+  single-MR ceiling), clean `Stop()` teardown with shim device fencing,
+  honest port MTU programming & validation, ASIC temperature monitoring
+  (`MTCAP`/`MTMP` + `TEMP_WARN` async events via `mlx_limits`), WR latency
+  histograms / CQE timestamps, portable credit/chunk-resume headers, and
+  multi-QP/multi-rail defaults. See `CHANGELOG.md` for the full record.
 * **P0 / P1 / P2 / P3 production gates pass on the maintainer's hardware**
-  (ConnectX-4 Lx on an ADT-Link PCIe Gen3 adapter ↔ NVIDIA DGX Spark peer over 40G).
-  This includes the SEND/RECV, one-sided WRITE, one-sided READ, RC atomics,
-  multi-QP scaling, and no-FLR stable-driver (INIT_HCA) re-init cycles.
+  (ConnectX-4 Lx over Thunderbolt PCIe Gen3 x4 and ConnectX-5 Ex over USB4
+  PCIe Gen4 x4 ↔ NVIDIA DGX Spark peer over 40G/100G).
+  This includes SEND/RECV, one-sided WRITE, one-sided READ, RC atomics,
+  multi-QP scaling, and no-FLR stable-driver (`INIT_HCA`) re-init cycles.
 * **Apple has not yet granted the PCI / UserClient entitlements.** A production,
   SIP-on install requires Apple to grant `com.apple.developer.driverkit.transport.pci`
   and `com.apple.developer.driverkit.userclient-access`. Until then, the driver is
@@ -92,8 +98,9 @@ symbols real consumers need, including a real `ibv_qp_to_qp_ex`.
   `com.apple.developer.*` entitlements the DEXT needs.
 * **Xcode** with the **DriverKit SDK** (and the `iig` tool) installed.
 * An **Apple silicon Mac** (the DEXT builds for `arm64e`).
-* A **Mellanox/NVIDIA ConnectX card** (ConnectX-4 Lx / ConnectX-7 tested) on an
-  ADT-Link PCIe Gen3 adapter or a PCIe slot. The DEXT matches PCI device `15b3:1015`.
+* A **Mellanox/NVIDIA ConnectX card** (ConnectX-4 Lx `15b3:1015` and
+  ConnectX-5 Ex `15b3:1019` live-tested; ConnectX-5 `15b3:1017` matched) on a
+  Thunderbolt/USB4 PCIe adapter or PCIe slot. See `src/dext/SUPPORTED_HARDWARE.md`.
 * A **peer Linux host** with `rdma-core` / `libibverbs` (`ibv_rc_pingpong`,
   `ibv_devinfo`) reachable over SSH — needed to exercise the data path end to end.
 * For development bring-up today: **SIP disabled** (or
@@ -274,6 +281,9 @@ Build the tools with `make -C src/dext utils`, then:
 
 ```sh
 ./src/dext/build/mlx_probe        # device probe / status (the ibv_devinfo equivalent)
+./src/dext/build/mlx_limits       # effective per-client limits, health syndrome, ASIC temperature
+./src/dext/build/mlx_mrrs         # PCIe Max Read Request Size readback / override
+./src/dext/build/mlx_lat          # two-machine WRITE/READ latency benchmark (Mac <-> Linux)
 ./src/dext/build/mlx_perf_test    # perf + interrupt counters, EQ timer period
 ./src/dext/build/mlx_port_counters --watch 5 --pcie   # port counters + PCIe link
 ./src/dext/build/mlx_rtt_bench    # direct-path latency (the ibv_rc_pingpong equivalent)

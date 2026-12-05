@@ -1,11 +1,773 @@
 # MelonDMA — Changelog
 
-A chronological record of what was implemented, decided and measured, consolidated from
-`dev/CHANGELOG.md`, `git-prod/CHANGELOG.md` and the dated notes in `dev/docs/*`
-(2026-09-02 → 2026-09-07). Dates follow the source files; within a day the order follows the
-original notes. Numbers are measured on one bench: Mac Studio M2 Ultra + ConnectX-4 Lx
-`15b3:1015` (PCIe Gen3 x4 over Thunderbolt, ~31.5 Gbit/s/direction ceiling) ⇄ NVIDIA DGX Spark
-(ConnectX-7, rdma-core 50.0), RoCEv2, MTU 4096.
+A chronological record of what was implemented, decided and measured. Numbers are measured on
+live hardware benches: Mac Studio + ConnectX-4 Lx `15b3:1015` (Thunderbolt PCIe Gen3 x4) and
+ConnectX-5 Ex `15b3:1019` (USB4 40 Gb/s / PCIe Gen4 x4) ⇄ NVIDIA DGX Spark (ConnectX-7,
+rdma-core 50.0), RoCEv2, MTU 4096.
+
+## 2026-12-05 — v0.8.0: ConnectX-5 / ConnectX-5 Ex support, dual-port takeover, multi-QP benchmarks
+
+**ConnectX-5 (`15b3:1017`) and ConnectX-5 Ex (`15b3:1019`) bring-up (DEXT 0.602–0.603):**
+- Implemented `MlxHCALoader::CreateCx5()` in `Sources/hw/MlxHCAConnectX4.cpp` (preserving the
+  matched PCI device ID for `0x1017`/`0x1018`/`0x1019`/`0x101a`).
+- Raised firmware page pool limits in `Sources/core/MlxFwPages.hpp` (`MLX_FW_MAX_PAGES`
+  `16384 -> 32768`, `MLX_FW_MAX_RUNTIME_EXTENTS` `8 -> 16`) for ConnectX-5/5 Ex firmware page
+  demand (8834 pages granted on ConnectX-5 Ex).
+- Propagated `bootFuncId` / `initFuncId` into `ProvidePagesContig()` / `ProvidePages()` during
+  `FwInit` in `Sources/MlxPCIDriver.cpp`.
+- Extended `IOPCIMatch` in `Info.plist`, `MlxRDMA.entitlements`, `Makefile`, `mlx_production.sh`,
+  and `mlx_developer_package.sh` to match `0x101515b3`, `0x101715b3`, and `0x101915b3`.
+- Fixed dual-port `AppleEthernetMLX5` teardown in `mlx_dev.sh` and `mlx_cold_takeover.sh` (kill
+  all matching `AppleEthernetMLX5` PIDs instead of only the first, and match `melondma|mlx` in
+  `status`/`doctor`).
+
+**Live verification on dual-port ConnectX-5 Ex (`15b3:1019`, MCX516A-CDAT) over USB4 40 Gb/s
+(ADTLINK UT4G, PCIe Gen4 x4, MPS 128, MRRS 4096, MTU 4096, ASIC 62.0 C, 0 errors):**
+- Mac → Spark RDMA WRITE: 26.50 Gbit/s (1 QP), 27.60 Gbit/s (2 QPs), 27.56 Gbit/s (4 QPs)
+- Mac → Spark RDMA READ: 27.67 Gbit/s (1 QP)
+- Spark → Mac RDMA WRITE: 27.67 Gbit/s
+- 4-QP full-duplex: 26.95 Gbit/s IN + 7.84 Gbit/s OUT = 34.79 Gbit/s aggregate
+- Latency: 4.00 µs (64B inline WRITE), 4.96 µs (64B loopback RTT)
+- 52+ GB transferred with zero errors.
+
+## 2026-10-21 (00:10) — temperature verified live on 0.594
+
+pid 35157, binary carries the new strings. Bring-up log: `MlxRoCE: temperature: ASIC 57.0 C, 1 sensor(s), firmware
+thresholds 95/105 C, max tracking on, TEMP_WARN requested and subscribed` — the CX-4 Lx advertises temp_warn_event and
+CREATE_EQ took the extra event bit. `mlx_limits`: `temperature: ASIC 57.0 C (peak 57.0 C), firmware warns at 105.0 C,
+re-arms below 95.0 C; 1 sensor(s), max tracking on, TEMP_WARN subscribed, warnings 0`. 22 s of 23.9 Gbit/s loopback
+bulk did not move the reading off 57.0 C, so a peak above the current value has not been observed yet; mte reads back
+set. No TEMP_WARN has fired (it needs 105 C).
+
+## 2026-10-21 — ASIC temperature: selector, max tracking, TEMP_WARN
+
+First read by hand through raw ACCESS_REG on 0.593: MTCAP lists one sensor (the ASIC); MTMP sensor 0 reads 57.0 C,
+firmware thresholds 105 C high / 95 C low. The QSFP is a passive copper DAC (Modultech QSFPp-DAC-005-C, SFF-8636
+device technology 0xa0), so MCIA returns no module temperature and none is reported. Layouts from the Spark's
+mlx5_ifc.h: MTCAP 0x9009 (sensor_count @0x19), MTMP 0x900A (temperature s16 at byte 6, mte@0x40, mtr@0x41,
+max at byte 10, tee@0x60, thresholds at bytes 14/18, name 24..31, 0.125 C units as mlx5 hwmon), general cap
+`temp_warn_event` @0x1d0, mlx5_eqe_temp_warning = two big-endian 64-bit sensor bitmaps.
+
+Source only (check-host passes, all 17 DEXT sources pass the DriverKit syntax check):
+- Bring-up (`MlxRoCE::ConfigureTemperature`, after the port MTU): read-modify-write of MTMP sensor 0 turning on max
+  tracking (mte, reset with mtr) and TEMP_WARN generation (tee=1), firmware thresholds kept; one log line with the
+  reading, thresholds and what took.
+- TEMP_WARN_EVENT is added to the async EQ mask only when the general caps advertise it (an unknown event type is a
+  BAD_PARAM on CREATE_EQ, the EQ the whole driver needs). The handler logs `TEMPERATURE WARNING #n` with the sensor
+  bitmaps and records count and time; it does not read MTMP itself, so no firmware command runs in the EQ handler.
+- New selector `kMlxUCMethodQueryTemperature` (0x1076), not behind the diagnostic entitlement: current, peak and
+  threshold temperatures in milli-C, sensor count, flags, warning count, last warning time. Shim
+  `rdma_query_temperature`, printed by `mlx_limits`. MTCAP/MTMP join the AccessReg whitelist.
+
+## 2026-10-20 (23:50) — MR registration is not slow; the 0.4-6.7 s was the command socket wait (correction)
+
+Asked to make Metal-memory registration faster, the measurements say there is nothing to speed up in the driver:
+- Microbenchmark (32 spans of 8 MiB, 64 MiB apart, four shifted rounds, `ibv_reg_mr`/`ibv_dereg_mr`): 65-79 ms per
+  32, i.e. ~2.3 ms per 8 MiB (2048 x 4 KiB MTT entries), identical for plain `vm_allocate`, the same memory wrapped by
+  `newBufferWithBytesNoCopy`, a buffer in a requested `MTLResidencySet` (what ggml-metal does), never-touched pages
+  and `posix_memalign`. Dereg costs ~0: the verbs MR cache keeps the registration.
+- In the live server, per-call timing added to the shim (`MELONDMA_MR_VERBOSE=1` now prints RegMR and DeregMR call
+  times) showed 204 registrations totalling 317 ms in the driver (max 11.4 ms) and 61 ms of deregistration, against
+  the 6.6 s the span path had reported. `sample` during the slow stream put 6396 of its samples in
+  `rpc_command_queue::exclusive_socket()` waiting on a condition variable: the stream waits for the graph already
+  queued on the connection, i.e. for the Spark to finish the next chunk, and the timer had started before that wait.
+- Corrected span-path numbers: queue wait mean 2.6 s (not registration), registration 68 ms mean / 87 ms max per
+  32-span stream, transfer 69 ms (26.5 Gbit/s). Re-run TTFT: spans 2K 2.80-2.89 s, 16K 22.96-23.31 s; old path 2K
+  2.81-3.06 s, 16K 22.63-22.77 s (one 25.4 s outlier). The spans path stays opt-in.
+- This also withdraws the "~5 Gbit/s" figure for the two-sided stream in the 23:10 entry: it was computed from
+  `streamed ... in M ms`, which includes the same wait. Against the no-stream runs the two-sided stream is about 110 ms
+  per 256 MiB (~19-20 Gbit/s), inferred, not measured directly; the span path saves ~30 ms of that and pays 68 ms of
+  registration. At best (registration free) the whole stream at 16K would gain ~0.13 s of 22.7 s.
+
+## 2026-10-20 (23:30) — split decode: layout costs 40%, crossings 5-7%; most of a crossing is the logits coming back
+
+qwen3.8-27b Q4, single stream, 3 x 256 tokens, standalone llama-server on 8099 with cluster-daemon's rdma env:
+
+| layout | tok/s | ms/token |
+|---|---|---|
+| Mac only (MTL0) | 26.2-26.5 | 37.9 |
+| Spark only via RPC (RPC0) | 10.9-11.3 | 90.7 |
+| layer split 55/45 (the `-split` preset) | 15.2-16.0 | 62.4-65.7 |
+| split 55/45, `-ot output.weight=MTL0` | 13.7-14.6 | 68.6-72.7 |
+
+- Solving the three layouts (layer cost proportional to the share, same crossings in split and RPC0): the Spark needs ~86
+  ms per token for the whole model, 2.3x the Mac (decode is memory-bandwidth bound), and the crossings cost c ~ 3-5 ms
+  per token, 5-7% of a split step. A model that fits on the Mac loses ~40% by being split: at batch 1 a layer split is
+  sequential, so every layer moved to the Spark adds its slower time. Layout dwarfs transport here.
+- Per decoded token the Mac sends ~35 KB (one SEND) and receives 1.52 MB (2.27 MB with everything on the Spark): the
+  logits over the whole vocabulary, because the output head sits on the last device. They come back two-sided through
+  the 256 KiB receive ring, the same ~5 Gbit/s path the KV stream used; ~2.4 ms of c. Receive wake (hw->poll) p50 41 us,
+  mean 53 us, p99 246 us.
+- Moving only `output.weight` to the Mac made it worse: the scheduler then bounces between devices (16 SENDs and 31
+  RECVs per token instead of 1 and ~5). Not a one-flag fix.
+- Transport levers left for split decode, each at most a few percent: return the logits one-sided (mailbox WRITE)
+  instead of through the ring; a split point that hands back the hidden state (~20 KB) rather than logits; polling
+  instead of event wake for decode responses.
+
+## 2026-10-20 (23:10) — disaggregated TTFT is Spark compute; the KV stream is already hidden (feature 2 closed)
+
+Real requests against a standalone `llama-server` (port 8099, cluster-daemon's rdma env, qwen3.8-27b Q4, prefill on
+the Spark, decode on the Mac, mmproj off so disagg engages), fresh random prompts, n_predict 1:
+
+| prompt | TTFT, stream on (today) | TTFT, stream off | final handoff, stream on / off |
+|---|---|---|---|
+| 2K | 2.80-2.85 s | 2.93-2.98 s | 48 ms / 170 ms + 8 ms |
+| 8K | 11.07-11.24 s | 11.37-11.40 s | 47 ms / 280 ms + 19 ms |
+| 16K | 22.71-22.81 s | 23.21-23.24 s | 48 ms / 470 ms + 34 ms |
+
+- TTFT is the Spark's prefill rate (~715-735 tok/s). The per-chunk KV stream (`GGML_RPC_RDMA_KV_DEVICE=1`) already hides
+  the transfer behind the next chunk's compute: switching it off costs only the end-of-prefill handoff. What transport
+  still leaves on the critical path is ~0.05-0.15 s, under 1% at 16K. The plan's 7-15% (from 2026-09-05) predates the
+  stream and does not hold any more.
+- `streamed N MiB in M ms` in the disagg log is not transfer time: it includes waiting for the Spark to finish the chunk
+  it is computing, which is why it swung from 0.85 s to 17 s across reps of identical TTFT.
+- The stream did travel the slow path: its destinations are one position range of every layer's K and V, a layer
+  apart in the decode KV buffer, so both one-sided arenas refused them and it fell to two-sided GET_TENSOR (the Mac
+  received 21,389 RECVs of 256 KiB, ~5.6 GB, for ~5.0 GB streamed; trace RECV post->hw p50 1.7 ms). A new opt-in path in
+  llama.cpp's ggml-rpc (`GGML_RPC_RDMA_KV_SPANS=1`) registers each dense span and sends one one-sided batch: 256 MiB in
+  ~80 ms, 26.5 Gbit/s instead of ~5. But registering 32 Metal-backed spans per stream took 0.37-6.7 s, so TTFT got
+  worse (16K 23.5-26.9 s); it stays off by default. Built only in `~/llama.cpp/build-rdma-trace`; the production
+  `build-rdma-macos` and the router on 8090 were not touched.
+- The Mac's own trace of that run: SEND 256 KiB post->hw p50 0.92 ms, RECV hw->poll p50 27 us / p99 197 us.
+
+## 2026-10-20 (22:45) — features verified live on 0.593: credits, two-machine control QP, inline control; flap needs a cable
+
+- **CQ credits (feature 3): `mlx_cq_credit_gate` PASS in both modes.** observe: one 128+64 QP attaches 192 of a
+  256-entry CQ; a second is flagged (384 > 256) and still created; a burst of 100 signaled WRITEs reads
+  outstanding 100 / high-water 100 and drains to 0; 40 posted receives count and a QP reset returns them; destroy gives
+  the capacity back to 0. strict: the overcommitting QP is refused with ENOSPC (verbs used to turn every refusal into
+  EIO; it now passes ENOSPC through) and the admitted one carries traffic with 0 stalls.
+- **Control QP, two machines (feature 1).** `mlx_ctrl_isolation` is now portable: `-S` on the Spark (stock rdma-core,
+  rocep1s0f1, GID 3) hosts three responder QPs, the Mac drives them over 192.168.100.2. 64 B control WRITE, 8 x 1 MiB
+  bulk Mac->Spark at MTU 4096 (25.2 Gbit/s, payload verified on the Spark):
+
+  | placement | p50 us | p99 us |
+  |---|---|---|
+  | idle | 6.25 | 13.75 |
+  | shared QP | 2654 | 2661 |
+  | own QP (shared or own CQ alike) | 24.2 | 46.1 |
+  | idle, inline (`-I`) | 4.08 | 5.25 |
+  | own QP, inline | 4.62 | 20.7 |
+
+  The separate QP removes head-of-line blocking (58x, 128x with inline); its CQ does not matter. What is left is the
+  control message's own DMA read queued behind the bulk reads: posting it inline (blue flame writes the WQE into the
+  card, no DMA read at all) takes p50 under load to 1.13x idle. p99 stays 3.9x idle, so the plan's p99 criterion
+  still fails; the tail is post->hw, in the card or on the wire. For llama.cpp's RPC layer: own QP and inline for
+  control messages, both needed. Loopback numbers (6.4x) overstate it because loopback shares one PCIe link.
+- **Link flap (feature 4) not proven yet.** `mlx_link_flap` (PAOS admin down, WRITE into the outage, IN-DOUBT, admin
+  up, same QP and MR afterwards): firmware accepts `admin_status=down` but keeps `oper_status` up and the Spark sees
+  nothing, most likely the card's KEEP_ETH_LINK_UP policy (not read back). The WRITE posted "into the outage"
+  completed, as it should with the wire up. The tool now restores admin up and reports SKIP in that case; `-e` waits
+  for an outage made outside (cable, or the Spark port set down, which needs sudo there).
+- `sudo ip link set enp1s0f1np1 down/up` on the Spark does not drop the wire either: the Spark's carrier counters
+  moved (carrier_down_count 21 -> 22, bond Link Failure Count 19 -> 20) but the Mac card's PHY counter (PPCNT group
+  0x12, `link_down_events` at counter-set byte 0xC0) read 0 over the 945 s since its last clear, which covers the
+  toggle, and no PORT_STATE_CHANGE arrived. Both cards keep the physical link up under an administrative down. Only a
+  pulled cable (or a PTYS renegotiation) makes a real outage; feature 4 stays unproven until then.
+
+## 2026-10-20 (22:30) — 0.593 live: port at 9022, MTU 4096 works, oversize path MTU refused at once
+
+Verified on 0.593 (pid 27528, binary contains the PMTU strings; AppleEthernetMLX5 not running), loopback:
+- Bring-up log: `PMTU oper 1522 -> 9022 (admin 9022, max 10000): RoCE MTU 4096`. Firmware applied the admin MTU
+  immediately; no port cycle was needed. Raw PMTU read agrees: admin 9022, oper 9022.
+- `mlx_limits`: `port mtu: max=4096 active=4096`.
+- `mlx_chunk_resume` passes at path MTU 4096, 2048 and 1024 alike: 32 x 1 MiB, 17 proven, exactly 15 resent, bytes
+  identical, 47% of an 11.3 ms clean transfer, QP reset 1.4-1.9 ms. Before this change 2048 and 4096 never completed.
+- Refusal: PMTU lowered to 1522 through `rdma_access_reg` (now whitelisted), active MTU followed to 1024, and a QP at
+  path MTU 4096 was refused at INIT->RTR in under a second (`MlxQP: QP[134] INIT2RTR refused: path_mtu 4096 B exceeds
+  the port's 1024 B`; shim `-EMSGSIZE`, verbs `EINVAL`) instead of RETRY_EXC 15 s later; MTU 1024 still passed.
+  PMTU restored to 9022, active 4096 again.
+- Not yet run: Mac<->Spark at MTU 4096 on 0.593.
+
+## 2026-10-20 (late) — the driver programs the port MTU, reports it honestly and refuses a path MTU it cannot carry
+
+Source only; `check-host` passes, all 17 DEXT sources pass the DriverKit syntax check. Layouts from the Spark's
+headers: PMTU local_port@0x08 max@0x20 admin@0x40 oper@0x60; PAOS local_port@0x08 admin_status@0x14 (1 up, 2 down)
+ase@0x20; RoCE overhead 96 B (GRH 40 + UDP 8 + BTH 12 + XRC 4 + AtomicETH 28 + ICRC 4, `iboe_get_mtu`).
+
+- **PMTU at bring-up.** `MlxRoCE::ConfigurePortMtu`, at the end of `Init`: target hardware MTU 9022 (the Spark's
+  9000 plus mlx5e's 22), capped at `max_mtu`. Skipped when already there, so re-inits are idempotent. After the write
+  `oper_mtu` is read back; if it lags, the port is cycled through PAOS down/up and polled for up to 5 s. A refused or
+  unreadable PMTU is logged and bring-up continues at whatever MTU the port has. One log line states the result:
+  `PMTU oper 1522 -> 9022 (...): RoCE MTU 4096`.
+- **Honest active MTU.** `QueryPort` re-reads PMTU and returns `maxMtu` and the new `activeMtu` (largest IB MTU whose
+  frame fits `oper_mtu - 22 - 96`; 1522 -> 1024, 9022 -> 4096) in what was the reserved byte after `gidType`, so the
+  layout is unchanged and an older DEXT reads as 0 = unknown. Shim: `rdma_port_attr.active_mtu`; verbs:
+  `ibv_query_port` takes `active_mtu` from it instead of copying `max_mtu`. `mlx_limits` prints both.
+- **Refusal at INIT->RTR.** `MlxQP::ModifyQP` refuses a connected QP whose `path_mtu` exceeds the active MTU with
+  `kIOReturnMessageTooLarge` and a log line naming both sizes; the shim maps it to `-EMSGSIZE` with its own message,
+  verbs to `EINVAL` (rdma-core's answer for a bad attribute). Unknown port MTU skips the check.
+- PMTU joins the `AccessReg` whitelist, so `rdma_access_reg(0x5003)` works under the diagnostic entitlement.
+
+## 2026-10-20 (22:15) — first live run of the features on 0.592: resume passes, CQE timestamps exist, path MTU hangs
+
+Running binary verified as 0.592 from `/Library/SystemExtensions/4C4AAD01…` (contains the IN-DOUBT strings). The
+0.589 hot update had failed on a stale 0.586 "terminating for uninstall" record (sysextd: "unexpectedly found a second
+extension with the same key blocking update"); reboot and takeover cleared it. All loopback, MTU 1024 unless noted.
+
+- **CQE hardware timestamps are written on CX-4 Lx.** `MELONDMA_TRACE_WR=1 mlx_rtt_bench 64 20000`, unmodified
+  binary: 21000 completions, `hw_timestamp_missing=0`, `clock_skew_clamped=0`. 64 B WRITE: post->hw 4.61 us,
+  hw->poll 0.64 us p50. Trace cost about 0.1 us on p50 (5.46-5.58 off, 5.58-5.67 on); `MELONDMA_CQ_CREDITS=observe`
+  5.62. Off is unchanged from before (0.547 was 5.96).
+- **Chunk resume PASS.** `mlx_chunk_resume` (32 x 1 MiB, chunk 17 under a bad rkey): 17 proven, REM_ACCESS_ERR
+  (vendor 0x8813) on 17, 14 flushed, QP RESET->RTS in 1.6 ms, exactly 15 resent, bytes identical, resend 47% of the
+  11.4 ms clean transfer (ideal 47%). This is also the first live reuse of a QP after RESET, which the shim fix made
+  possible.
+- **Control isolation: a separate QP removes head-of-line blocking but not saturation queueing.** 64 B control WRITE
+  under 8 x 1 MiB bulk at 23.6 Gbit/s: idle p99 7.5 us; on the bulk QP 2854 us p99, which is the 8 MiB queued ahead at
+  line rate; own QP 48.4 us p99 (59x better), and its own CQ changes nothing (shared-cq 48.8). The plan's criterion
+  (isolated p99 <= 2x idle) fails at 6.4x. The trace puts all of it in post->hw (~37 us), i.e. in the card/PCIe path.
+  It is flat across bulk WR sizes from 16 KiB to 4 MiB, so the card does not arbitrate at WQE boundaries; it follows
+  bulk throughput instead (10 us p50 at 14.7 Gbit/s, 23.5 at 22.2, 41.6 once saturated). On loopback both directions
+  share one PCIe link, so the two-machine number is still owed before deciding anything about llama.cpp's RPC layer.
+- **Path MTU above 1024 fails because the port MTU is firmware's default 1522, and the driver says 4096.** Raw
+  ACCESS_REG through `rdma_dbg_exec`: PMTU `max_mtu=10000 admin_mtu=1522 oper_mtu=1522`. A RoCE frame with a 2048 B
+  payload does not fit; 1024 + headers does. The driver never writes PMTU, `MlxRoCE::QueryPort` hard-codes
+  `maxMtu = 5` and verbs_compat sets `active_mtu = max_mtu`, so every consumer is told 4096. Goodput at MTU 4096
+  Mac<->Spark worked at 0.547, so PMTU was larger then; most likely inherited from AppleEthernetMLX5 before a takeover
+  and lost to a reset since (not proven). The Spark side is at 9000 (`mac-rdma-bond`, rocep1s0f1 active_mtu 4096).
+  `rdma_access_reg` returned EIO only because `MlxRoCE::AccessReg` whitelists registers and PMTU is not on the list;
+  the shim maps that kIOReturnUnsupported to -EIO.
+- **It is not a silent hang, it is a 15 s retry budget.** No frame reaches the responder (`rx_write` flat) while
+  `local_ack_timeout` climbs ~1.8/s; RETRY_EXC (vendor 0x8115) arrives after 15.4 s at timeout 14 / retry 7. The
+  firmware's ACK timer has a floor: timeout 10 and 14 give the same 15.4-15.6 s; retry 1 gives 2.7 s; timeout 18 with
+  retry 1 gives 10.7 s. The earlier 12 s wait was simply too short. The QPC encoder matches the Spark's mlx5_ifc
+  offsets bit for bit (ack_timeout 0x100, retry_count 0x38d, next_send_psn 0x3c8); raw QUERY_QP cannot confirm the
+  live value because firmware wants the full output buffer (status 0x51) and DbgExec carries 128 bytes.
+- Link state reads `unknown` (no port event since boot); the down/up path still needs a cable pull.
+- The CQ overcommit warning fires on `mlx_qp_scale` (64-entry CQ, 64+64 queue): correct, but noisy for that tool.
+
+## 2026-10-20 — features from the second paper pass: WR tracing, CQ credits, control QPs, chunk resume, link IN-DOUBT
+
+Implements the in-tree parts of `docs/research/rdma-features-2-implementation.md`. Source only: `check-host` passes
+(new `mlx_portable_tests` included), all DEXT sources pass the DriverKit syntax check, the new tools build and sign.
+Nothing has run on the card yet. Feature 2 (pipelined KV) lives in llama.cpp / pd-bridge and is not touched.
+
+Reading the code against the plan corrected three of its premises:
+- `MlxQP.cpp` does not refuse a QP whose CQ is too small; it logs, per QP, and never sums the QPs sharing a CQ.
+- The CQE has carried `timestamp_h/l` all along and the HCA clock is already calibrated (156250 kHz, 0.508).
+  `cq_timestamp_format` only selects free-running vs real-time on newer parts; it is not needed to get a timestamp.
+  Whether CX-4 Lx fills the field is still unmeasured: the trace counts zero timestamps as `hw_timestamp_missing`.
+- Nothing quarantines on a missing CQE or a port flap. Quarantine comes from command timeouts, health and teardown.
+  The real defect was smaller: every PORT_STATE_CHANGE, DOWN included, was published to clients as PORT_ACTIVE.
+
+Shim (`librdma_shim`):
+- **Per-WR trace** (SigmaTrace 2610.24328). Post stamps per ring slot (mach ticks, one read per post call), decoded
+  CQEs split into post->poll, post->hw and hw->poll per operation class, log-linear histograms (12.5% resolution,
+  `rdma_lat_hist.h`). The card clock is mapped to the host from `QueryHcaClock` samples every 200 ms on a utility
+  queue, never on the poll path. `MELONDMA_TRACE_WR=1` traces every QP and prints summaries to stderr at QP destroy and
+  device close, so unmodified consumers can be traced from the environment. API: `rdma_qp_trace_*`,
+  `rdma_trace_set_sink`; verbs: `ibv_mlx5_qp_trace*`. Off costs one predicted branch per post and per CQE.
+  Known bias: the driver samples the host clock after the low timer half returns, so the hw split is late by about
+  one MMIO return trip; the sum is exact.
+- **CQ credits** (dmaplane 2603.10030, `in_flight <= max_credits <= CQ depth`). Every CQ now knows the summed
+  capacity of the queues completing into it and logs once when that exceeds its depth. `MELONDMA_CQ_CREDITS=observe`
+  folds each QP's head/tail deltas into an outstanding count with a high-water mark (deltas, so a QP reset or a post
+  outside the public entry points cannot drift it); `=strict` also refuses overcommitting QP creation and posts that
+  would pass the depth. `rdma_cq_credit_query` / `ibv_mlx5_cq_credits`.
+- **Control-class QPs** (2610.01380, CATS 2606.16924). `rdma_qp_set_control(qp, max_bytes)` refuses any WR with a
+  larger payload (`EMSGSIZE`), so bulk data can never queue ahead of control messages on that QP.
+- **QP reuse after RESET was broken on the direct path and is fixed.** 2RST makes the card and the driver count from
+  zero; the shim kept its old heads, so the first post after recovery would ring the doorbell for N+1 WQEs over a
+  zeroed ring. `rdma_modify_qp(... RESET)` now zeroes indices, per-slot metadata, trace stamps and both doorbell-record
+  counters and republishes the shadow, as rdma-core's `mlx5_modify_qp` does. The existing recovery gate only ever
+  went RTS->ERR->RESET and stopped, which is why this never showed.
+
+Portable headers (`usermode/portable/`, C11, no verbs dependency, build on the Spark too):
+- `melondma_credit.h`: dmaplane's window and watermark hysteresis, plus remote credit return as a running count the
+  receiver RDMA-WRITEs into an 8-byte slot (16-bit epoch over 48-bit count, so a word from before a reconnect is
+  ignored).
+- `melondma_chunked.h`: a large WRITE as one WR per chunk with resume (SDR-RDMA 2505.05366, MRC 2606.18170). On one
+  RC QP, success at posting position p proves 0..p, a real error at p proves 0..p-1, a flush proves nothing; after QP
+  recovery only unproven chunks are posted again.
+
+Driver:
+- PORT_STATE_CHANGE decodes `event_sub_type` (EQE byte 3; codes read from the Spark's `linux/mlx5/device.h`: DOWN 1,
+  ACTIVE 4, INITIALIZED 5, LID 6, PKEY 7, GUID 8, CLIENT_REREG 9). DOWN posts PORT_ERR and moves the link to IN-DOUBT;
+  ACTIVE posts PORT_ACTIVE and logs `IN-DOUBT -> LIVE after N ms down`. No QP, MR or quarantine is touched either way.
+  New selector `kMlxUCMethodQueryLinkState` (0x1075) returns the state and outage history; `rdma_query_link_state`,
+  printed by `mlx_limits`. A separate selector rather than a longer runtime-status block, whose size check is strict.
+
+Tools: `mlx_ctrl_isolation` (control 64 B WRITE latency idle / shared-qp / shared-cq / isolated under 1 MiB bulk,
+criterion isolated p99 <= 2x idle p99, with the trace split when the control QP is separate) and `mlx_chunk_resume`
+(32 x 1 MiB, chunk 17 posted under a bad rkey, QP recovered, expects exactly 15 resent and identical bytes).
+
+## 2026-10-16 (18:52) — fourth live Stop on 0.585: no crash, FLR fallback works, Apple's driver races our Stop
+
+Kernel log streamed to `~/Library/Logs/melondma-stop-test-4.log` so a panic could not erase it. Our DEXT did not
+crash; clients detached; fence 1.4 ms. `QP[131] destroy refused with in-flight WQEs` twice: the reset-and-retry
+ran, but a trusted QP's `DestroyQP` re-reads the client's shadow, which still showed the detached client's posts.
+DMA quarantine followed, then the new fallback: `FLR before releasing the card` -> `PerformFlr: verified DMA
+boundary` -> `card handed over clean` (120 ms). Cleanup then sent DESTROY_EQ (0x302) to the reset card, which
+failed (fw_status 4) and re-entered quarantine.
+
+AppleEthernetMLX5 was launched at 18:52:40.397, while our Stop still held the PCI device open (closed at .502),
+and died on its own `Assertion failed: (!pciDev->Open(owner, 0)), function probe, AppleEthernetMLX5.cpp line 43`.
+Nothing re-probed after our close; the card stayed orphan with no further kernel events.
+
+Fixes in source (all 19 sources pass the DriverKit syntax check, not yet live):
+- after a successful teardown `ResetQP`, `MlxQP::Free` clears `trustedFastPath` so `DestroyQP` stops reading the
+  gone client's shadow;
+- after the Stop FLR, EQs and the boot UAR are marked destroyed (`MarkDestroyedByTeardown`, as StableInitCycle
+  does) and PD/XRCD/HCA state is cleared, so Cleanup only releases memory.
+Open: a graceful Stop always outlasts Apple's probe, which asserts instead of retrying; the card has to be
+re-probed (`mlx_rematch_probe probe`, root) after our close.
+
+## 2026-10-16 (18:40) — kernel panic in AppleEthernetMLX5 after our Stop; teardown no longer quarantines on idle QPs
+
+Third live Stop (`driver-release` 18:38:53 on 0.583): our DEXT did not crash this time (no report), the fence
+fired in 1.3 ms, and AppleEthernetMLX5 was launched at 18:38:53.56. At 18:39:56 the Mac panicked: `Kernel data
+abort`, far 0x0, panicked task `com.apple.DriverKit-AppleEthernetMLX5`. Symbolicated with atos against the
+on-disk kernel (UUID matches) and the dext: `SetPowerState_Impl -> load -> startEQs -> AppleEthernetMLX5EQ ->
+Cmd::exec -> CmdWorkEnt::waitFor (.cold.2)`, then a kernel call from that failure path faulted (kernel frames
+stripped). Apple's first CREATE_EQ never completed.
+
+Most likely cause, from the 17:57 Stop whose log survived: `fRoCE->Free() -> MlxQP::Free` asks `DestroyQP` to
+destroy every QP, `DestroyQP` refuses a QP with posted-but-unconsumed WQEs ("destroy refused with in-flight
+WQEs"; a receive queue nearly always has some), `Free` declared it unverified, the device entered DMA
+quarantine (`QPS|0x83`, BME fenced) and Stop skipped TEARDOWN_HCA. The next owner then got a live, initialized HCA
+whose firmware pages our exiting process released. The client cleanup that used to reset-and-retry such QPs no
+longer runs since clients are detached, so this now hits every Stop with an idle receive QP. The kernel logs of
+the panicked boot did not persist, so the 18:38 Stop's own path is inferred, not read.
+
+Fixes (source, DriverKit syntax check passes for all 19 sources, not yet live):
+- `MlxQP::Free`: on `kIOReturnBusy`, `ResetQP` (2RST flushes both queues) and retry `DestroyQP`.
+- `Stop_Impl`: if teardown still ends in DMA quarantine with the BAR alive, `PerformFlr()` before releasing the
+  card, then release the retained pages. Only a verified FLR ends firmware DMA ownership; handing the card over
+  without it is what the next driver tripped on.
+
+After the panic reboot our extension is gone (the deactivation completed at boot) and AppleEthernetMLX5 owns the
+card cleanly; getting MelonDMA back is release -> reboot -> takeover.
+
+## 2026-10-16 (late night) — 0.581 Stop: clients detach cleanly; the bundle must outlive fRoCE->Free()
+
+Second live Stop (`driver-release` 18:06:23 on 0.581, ace-serve and `mlx_fence_probe --wait` attached): the log
+shows `detached 2 user client(s) before verbs teardown`, the fence fired 1.3 ms after the last alive sample, and no
+client Stop crashed. The driver itself then died in `fRoCE->Free() -> MlxQP::Free -> DestroyQP ->
+RefreshFastPathStateLocked` (report 18:06:24): the detach had already returned each client's doorbell bundle,
+and QP teardown reads the trusted QP's DB record and shadow out of that bundle's memory. A bug of the previous
+change, not of Stop.
+
+Fix: `DetachFromCore(void **bundleOut)` hands the bundle to the driver instead of freeing it; the driver keeps
+them in `fDetachedBundles` and frees them with `MlxFreeDetachedBundles()` right after `fRoCE->Free()` in Stop and
+in Cleanup, while the UAR pool still exists. All 19 DEXT sources (incl. regenerated iig impls) pass the DriverKit
+syntax check. Not yet exercised live.
+
+## 2026-10-16 (night) — verified on 0.579; Stop got further and exposed a client use-after-free
+
+0.579 checks: `mlx_qp_scale` on the build libraries 1.87M op/s at 16 lanes (1.17-1.21M at 8); Mac->Spark 64 B
+WRITE t_typical 5.79 us, one poll 22 ns; goodput 26.97 / 26.95. The fence fired for real twice: ace-serve logged
+`driver gone, 1 UAR window(s) fenced` when the release killed 0.578, and `mlx_fence_probe --wait` saw a
+`driver-release` 1.3 ms after its last alive sample.
+
+That `driver-release` was the first live Stop since the `StopInterrupts` fix. It no longer aborts at the top:
+`Stop — graceful teardown`, BAR accessible, then a DMA quarantine (reason 0x51505383, "unverified firmware
+object", so TEARDOWN_HCA was skipped and 4471 pages retained). The process still died, now with SIGSEGV in
+`MlxRoCE::DestroyQP` from `MlxUserClient::Stop -> Cleanup -> ReleaseOwnedResources` (report 17:57:31): each user
+client cached a raw `fRoce` pointer, the driver's Stop deleted that object, and the client's own Stop arrived
+afterwards on its own queue.
+
+Fix: the driver keeps a registry of live user clients (`RegisterClient` from the client's Start,
+`UnregisterClient` at the top of its Cleanup) and `DetachClients()` runs in Stop and Cleanup right after
+`StopInterrupts`, before any verbs object is freed. `MlxUserClient::DetachFromCore` takes the client's method
+lock, drains the data path, drops its ownership tables without issuing firmware commands (`fRoCE->Free()` issues
+them), returns the doorbell bundle while the UAR pool still exists, and marks the client detached: every later
+method returns `kIOReturnNotAttached`, and its Cleanup finds nothing left to free. Lock order is registry lock,
+then client method lock; a client never holds its method lock while touching the registry. All 17 DEXT sources
+pass the DriverKit syntax check with regenerated iig headers. Not yet exercised live.
+
+Still open: `ReinitFw` / `StableInitCycle` / the phase-2 rebuild also replace `fRoCE` under other clients' feet.
+They run inside a privileged client's own method, so detaching every client there would self-deadlock on that
+client's lock; they need a variant that skips the caller. Diagnostic-only paths.
+
+## 2026-10-16 (evening) — getenv was the multi-lane ceiling; Stop no longer aborts
+
+**Poll path.** A `sample` profile of a busy-polling `mlx_lat` put 77% of `ibv_poll_cq` inside `getenv`:
+`rdma_poll_cq` read `MELONDMA_DIRECT_CQ` on every call, and libc's `getenv` takes a process-wide environment lock
+before scanning the environment. Every polling thread queued on that one lock. It is now read once per process,
+together with the post-path switches (`MELONDMA_POST_BATCH`, `MELONDMA_DEBUG_WQE`, `MELONDMA_DEBUG_POST`) and
+`MELONDMA_HW_CQ_EVENT` in `ibv_req_notify_cq`. One poll: 78 -> 21-23 ns. `mlx_qp_scale` 64 B, same card, A/B in
+alternating rounds against the 0.578 build libraries:
+
+| lanes | before (op/s) | after (op/s) |
+|---:|---:|---:|
+| 1 | 177-183k | 175-184k |
+| 4 | 625-627k | 680-683k |
+| 8 | 733-770k | 1.17-1.21M |
+| 16 | 485-519k | 1.86-1.88M |
+
+The 1/n fall past eight lanes recorded in DEEP-ANALYSIS §3 as "the benchmark measures the host" was this lock.
+Single-lane Mac->Spark latency is unchanged (t_typical 5.92-6.00 us, post_p50 0.50-0.79 in both arms): one
+thread never contended, and the wire dominates the wait.
+
+**MR activation.** `ibv_post_send`/`ibv_post_recv` no longer take `mr_cache_lock` and walk the whole MR cache on
+every post: a context generation counter is bumped when an indirect MR that needs activation enters the cache,
+and a QP walks only when it is behind. The walk restarts from the head after dropping the lock instead of
+following `entry->next` of an entry that may have been evicted meanwhile (use-after-free).
+
+**Stop.** `StopInterrupts` called `WakeupWithOptions` on the completion and command wait queues directly from
+`Stop_Impl`; DriverKit asserts that it runs on the owning queue and aborted the process before `TEARDOWN_HCA` and
+the page reclaim. Both dext crash reports on record (2026-10-14 18:29, 2026-10-16 11:44) are that stack. The
+wakeups now run inside `DispatchSync`, like every other wakeup in the driver. Not yet exercised by a live Stop.
+
+**Errors.** verbs maps shim post results through one `post_errno()` and keeps `ENODEV` distinct.
+
+## 2026-10-16 (later) — the shim fences a device whose driver is gone
+
+Clients map UAR pages that are windows into the card's BAR, and nothing told them when the DEXT died or the
+card moved. A late blue-flame store then hit a dead or reassigned PCIe window, which Apple silicon reports as a
+kernel panic (the 2026-10-15 `LLC Bus error ... NCWR` from ace-serve), and twice today ace-serve was left holding
+mappings from a previous driver instance after a restart.
+
+librdma_shim now registers `kIOMessageServiceIsTerminated` interest on the driver service for every open device,
+on a private dispatch queue (no run loop needed). On termination `rdma_device_fence()` marks the device dead and
+swaps each UAR window for anonymous memory with `mmap(MAP_FIXED)`, only after `mach_vm_region` confirms the range
+is still the IOKit mapping, so a store that already passed the check lands in RAM. Posts return `-ENODEV`, the two
+MMIO writers skip the store, and verbs passes `ENODEV` up instead of `EIO`. Fenced slots are not unmapped by the
+shim: the kernel deallocates the range itself when the connection closes (observed: the next client's window
+lands on the same address). New API: `rdma_device_alive()`, `rdma_device_fence()`.
+
+`build/mlx_fence_probe` (`make fence-probe`) checks it on live hardware without disturbing the driver: IOKit
+mapping before, RAM after with stores reading back, `alive=0`, and a fresh client mapping normally afterwards —
+PASS on 0.577. `--wait SECONDS` watches a mapped device across a real DEXT restart; that run, and consumers that
+reopen on `ENODEV`, are still to do. The window between the driver dying and the notification arriving is not
+measured yet.
+
+## 2026-10-16 — USB4 enclosure: both directions at the Gen3 x4 wall, MRRS 4096 by default
+
+The card moved from the Wavlink UTE02 (Thunderbolt 3, Alpine Ridge) to an ADTLINK UT4G (ASMedia ASM2464, USB4
+40 Gb/s). Still Gen3 x4, still 128 B max payload on every bridge. MCDMA's 4 MiB QD1 MTU 4096 recipe, 3 rounds,
+byte-checked: into the Mac 26.91 / 26.96 Gbit/s (was 23.0 / 23.1), out of the Mac 24.50 / 24.45 (was 21.2 / 21.2).
+
+MPCNT write stalls dropped from 76-83% to 0%, so the tunnel no longer starves the card of credits. Into the Mac
+the card still pauses the Spark because the link itself is full: Gen3 x4 with 128 B TLPs and 3DW headers carries
+27.25 Gbit/s of payload before DLLPs, measured 26.96-27.06 at 1-4 QPs. Out of the Mac a single QP is held by the
+card's per-QP read pipeline (2 QPs 26.16, 4-8 QPs 26.34), and here **MRRS now matters**, unlike on Thunderbolt 3:
+512/1024/2048/4096 give 24.49/24.79/24.85/25.10 at 1 QP and 26.34/26.69/26.87/26.97 at 4 QPs. 4 KiB latency is
+unchanged by MRRS, all four cells within 0.08 us. Both directions at once (two pairs, 4 QPs): 25.57 out + 25.82 in.
+
+`Start` now installs MRRS 4096 as the override (`kMlxDefaultMrrsBytes`), after reading the Device Control value
+IOPCIFamily programmed, so `mlx_mrrs restore` still returns to macOS's 512 and the override is re-applied after
+every FLR as before.
+
+## 2026-09-21 (verified) — the host-MTT path works, and the ceiling moved from 240 MiB to 504 MiB
+
+All four arms of `mlx_umr_mr_probe` pass, byte-compared, and the `QUERY_MKEY` readback records nothing, so the
+card holds the key exactly as the driver asked. The loopback write (first page of the MR into its last, so
+both ends of the MTT are exercised) is correct at 4, 16, 64, 240, 256, 384 and 504 MiB. No quarantine, no
+recorded failure, card healthy throughout, 864 MiB pinned at peak across one run.
+
+The old 240 MiB ceiling is gone. The new one is exactly where the code says it should be: a single UMR's
+`xlt_octowords` is 16 bits, so 65,535 octwords, 131,070 entries, 511.99 MiB. 504 MiB registers and passes the
+byte check; 512 and 520 MiB are refused before anything is created, reported as `stage=mtt_octwords`
+(`kIOReturnNoSpace`) and `errno 7` at the caller. That is an understood boundary rather than a discovered
+one, and lifting it means chunking the MTT across several UMRs with `xlt_offset` /
+`MLX5_UMR_TRANSLATION_OFFSET_EN`, which is what Linux's `_mlx5r_umr_update_mr_pas` does in its post-per-buffer
+loop.
+
+`RDMA_MAX_DIRECT_MR_BYTES` went from 192 to 384 MiB. It only sizes the children of the opt-in indirect
+composition — a single `ibv_reg_mr` is tried directly first and reaches 504 MiB without it — but its comment
+was reasoning from the CREATE_MKEY mailbox, which stopped being the constraint, and 240 children now describe
+90 GiB instead of 45.
+
+Summary of the three defects this path had, all in the same buffer and all fixed: the mkey was created in a
+protection domain its publishing QP did not share (and this card will not move a PD by UMR, so the QP moved
+instead); the MTT was written host-endian into a field the card reads big-endian; and the entry count was not
+rounded to the 64-byte unit the card copies translations in.
+
+## 2026-09-21 (last) — the card ignores MLX5_MKEY_MASK_PD, so the UMR QP moves to the client instead
+
+`QUERY_MKEY` answered in one line: `stage=umr_verify card_pd=16 mismatch=pd`. One field, and it is the one
+field the WQE explicitly asked to change. Everything else the mask claimed landed: the free bit cleared, and
+`start_addr`, `len`, `log_page_size`, `translations_octword_size` and local read all read back as the driver
+set them. So the mask is being honoured — at the offset the card expects, with the mkey context laid out the
+way it expects — for every bit except `MLX5_MKEY_MASK_PD`, which this ConnectX-4 Lx silently drops. There is
+no capability bit that advertises this (the ones that exist cover entity size, atomic and indirect mkeys), and
+the UMR still completes with success, so nothing but a readback would have shown it.
+
+That makes Linux's arrangement unavailable here. `mlx5_ib` runs one UMR QP in a dedicated `umrc.pd` and lets
+the enable UMR carry each key into its user's domain; on this card that move never happens, and a key left in
+the driver's domain is refused for every access by a client QP — which is exactly the pair of syndromes the
+probe found, `LOCAL_PROT_ERR` as a source and `REMOTE_ACCESS_ERR` as a target.
+
+So the QP comes to the client instead of the key coming to the driver. The internal UMR machinery is now one
+set per protection domain — PA mkey, CQ and RC QP, all created in that client's PD, with the loopback RoCEv2
+GID shared across them — held in four slots and built on first use. A large registration from a fifth
+simultaneous domain is refused (`stage=umr_slots`) rather than served with a key the card would reject. The
+free mkey goes back to being created in `req->pd`, and the UMR WQE still sets `MLX5_MKEY_MASK_PD` to the same
+value it already holds: a no-op on this card, correct on one that honours it, and the readback now reports
+`card_pd` and `asked_pd` side by side so the next reader never has to guess whose domain a number is.
+
+`make check-dext` compiles clean. Unverified on hardware at the time of writing.
+
+## 2026-09-21 (later still) — the PD fix cleared registration, and the key is still refused for every access
+
+With the three fixes in, every size registers: 1, 4, 64 and 240 MiB, no failures recorded, no quarantine,
+card healthy, `dma: peak=309 MiB`. That is as far as registration goes, and registration was never the
+question.
+
+`tools/mlx_umr_mr_probe` is the new discriminator. `mlx_large_mr_dma` uses one MR for both ends of a loopback
+RDMA_WRITE, so a failure there cannot separate a key that will not be read locally from one that will not be
+written remotely. The probe registers a small MR (below the large-MR boundary, so an inline-PAS key) and a
+large one (host MTT published by a UMR) and runs the four combinations, each with its own completion status,
+vendor syndrome and byte comparison. A failing arm puts the QP in ERR, so `MELONDMA_PROBE_ARM` runs one at a
+time.
+
+| arm | result |
+|---|---|
+| small -> small | ok (the control: the harness works) |
+| large -> small | `LOCAL_PROT_ERR`, syndrome 0x04, vendor 0x52 |
+| small -> large | `REMOTE_ACCESS_ERR`, syndrome 0x13, vendor 0x88 |
+| large -> large | `LOCAL_PROT_ERR`, syndrome 0x04 |
+
+Both sides refuse the key: the requester will not read through it and the responder will not write through it.
+That is not a translation defect — a wrong MTT entry moves data to the wrong place or trips on one page, it
+does not make a key invalid for every access from both directions. It is a blanket refusal, and the two
+things that produce one are a protection domain the QP does not share and an mkey still in its `free` state.
+`MELONDMA_MR_VERBOSE=1` shows both MRs described with 4 KiB pages (1024 and 256 entries), so the page-size
+picker is not the variable either, and 1024 entries is already a multiple of eight.
+
+The card's own view is the only thing that separates those two, so `RegMR` now reads the key back with
+`QUERY_MKEY` straight after a successful UMR and compares what the card holds against what the driver asked
+for: the free bit, the PD, local read, `log_page_size`, `start_addr`, `len` and
+`translations_octword_size`. A disagreement is recorded through the existing stage channel as
+`stage=umr_verify card_pd=<n> mismatch=<fields>`; agreement records nothing, so a quiet line means the card
+and the driver hold the same key and the fault is somewhere else entirely. Offsets taken from
+`mlx5_ifc_query_mkey_out_bits` (MKC at bit 0x80) and `mlx5_ifc_mkc_bits` in the Spark's own header.
+
+Ruled out along the way: there is no firmware capability that forbids moving a PD by UMR — the caps that do
+forbid things are `umr_modify_entity_size_disabled`, `umr_modify_atomic_disabled` and
+`umr_indirect_mkey_disabled` — and the UMR control and mkey segments in this driver match Linux's
+`mlx5_wqe_umr_ctrl_seg` and `mlx5_mkey_seg` field for field, so the `mkey_mask` is being read from the offset
+the card expects.
+
+## 2026-09-21 (latest) — what the card was actually refusing: the UMR's protection domain
+
+The instrumented CQE named it in one line: `stage=umr_cqe wc_status=12 vendor_syndrome=0x7806`, which is
+syndrome `0x06` and vendor syndrome `0x78`. Syndrome `0x06` is `MW_BIND_ERR` — not a bad translation, not a
+length mismatch, not an access violation: a refusal to modify the key at all. That narrows the cause to the
+handful of checks the card runs before it looks at the MTT, and one of them was failing by construction.
+
+A UMR may only touch an mkey that shares the posting QP's protection domain. The free mkey was created in
+the client's PD (`req->pd`) while the internal UMR QP lives in the driver's own (`s->core->GetPd()`), so
+every UMR was asking to modify a key in a domain it had no business in. Linux has a whole dedicated PD for
+this — `dev->umrc.pd`, which its UMR QP and all of its cache mkeys are created in — and its enable UMR is
+what moves a key into the user's PD: `mlx5r_umr_final_update_xlt` always ORs `get_umr_update_pd_mask()` into
+an enable's `mkey_mask`, and `mlx5r_umr_set_update_xlt_mkey_seg` writes the target `pd` into the mkey
+segment. Read from `drivers/infiniband/hw/mlx5/umr.c` at v6.17, with the mask bits and the segment layout
+checked against the Spark's own `include/linux/mlx5/device.h`, not from memory.
+
+So the driver now does the same thing: `mlxEncodeCreateMkeyFreeMtt` is called with the driver's PD, and the
+UMR WQE carries `MLX5_MKEY_MASK_PD` plus the client's PD in `flags_pd`. Because Linux couples the PD and
+access groups in one mask (an enable updates both or neither), the WQE also claims `MLX5_MKEY_MASK_LR` and
+sets local read unconditionally, as `mlx5r_umr_set_access_flags` does. `PAGE_SIZE` still stays out of the
+mask: ConnectX-4 Lx refuses it (`umr_modify_entity_size_disabled`), which is what the first version of this
+path learned the hard way.
+
+Two further defects in the same buffer, found while reading it against the kernel and fixed in the same pass
+— neither could have produced `MW_BIND_ERR`, and both would have been the next failure:
+
+- **The MTT was written host-endian.** `struct mlx5_mtt` is a `__be64` ptag, and the inline CREATE_MKEY path
+  reaches that layout through `mlxSetBits`; the host-MTT path stored `pas[i] | 3` natively, which on this
+  little-endian Mac describes a completely different set of pages.
+- **The entry count was not rounded to the card's copy unit.** UMR moves translations in 64-byte units
+  (`MLX5_UMR_FLEX_ALIGNMENT`, applied by `mlx5r_umr_get_xlt_octo`'s `ALIGN`), so the octword count must be a
+  multiple of four — eight 8-byte entries. `RegMR` now rounds up and zero-fills the tail (the padding sits
+  past the mkey's length and is never translated), `mlxEncodeUmrMttWqe` refuses a misaligned count outright,
+  and the MTT buffer is explicitly zeroed because `IOBufferMemoryDescriptor::Create` does not promise it.
+
+Unverified on hardware at the time of writing: the host checks pass and the reasoning is the kernel's own,
+but only a registration above 1.875 MiB on the bench settles it.
+
+## 2026-09-21 — instrumenting the host-MTT + UMR path
+
+The large-MR path in the tree is no longer the inline-PAS one these notes were arguing with: registrations
+above 480 x 4 KiB now go through host MTT plus an internal UMR QP (`MlxMR::EnsureUmrState` builds a PA mkey,
+a loopback RoCEv2 GID, its own CQ and an RC QP raised to RTS against itself). On the bench that path refuses
+everything above the small-MR boundary: 1 MiB registers, 4 MiB comes back `IOError`, 64 and 240 MiB
+`NotReady`, with no quarantine, the card healthy, firmware answering commands and never asking for pages.
+
+Fifteen failure returns in that path share four kern_returns between them, so the code alone cannot say
+which step gave up, and a DEXT's `IOLog` is not readable on this machine. `MlxMR::NoteStage` now records the
+stage and the kern_return of the last failed large registration (stage in the high byte),
+`MlxPCIDriver::NoteMrFailure` keeps it, `QueryRuntime` reports it (runtime ABI v4, 152 bytes), and
+`mlx_limits` prints `last large-MR failure: stage=<name> kr=0x...`. The stages are the ones a reader of
+`EnsureUmrState` would name: `umr_roce`, `umr_pa_encode`, `umr_pa_mkey`, `umr_gid`, `umr_cq`, `umr_qp`,
+`umr_rts`, then `mtt_octwords`, `umr_state`, `mtt_buffer`, `mkey_encode`, `mkey_exec`, `umr_post`,
+`umr_cqe`, `umr_timeout`.
+
+## 2026-09-21 (later) — the instrument answered, and two of my own changes came back out
+
+The post-mortem counters earned their keep on the first run: `page_requests_seen=0` through a stalled
+command. Firmware never asked for ICM pages, so the page-starvation theory is dead, and with it the reason
+for serving page requests from inside every command wait. That call is gone; all it did was put a second
+command in flight beside the one being waited on. The one-shot drain after a command has already missed its
+deadline stays, because it costs nothing until something is already wrong.
+
+The same run showed the price of the other change. With the segment page-size picker live, the driver
+refused a **4 MiB** registration — firmware status 4, bad resource — where the 4 KiB path had been
+registering 240 MiB without complaint. The picker is correct on paper, has host tests, and never actually
+produced a coarse page for a real buffer (every successful registration logged 4 KiB), so it is now unused:
+`RegMR` asks for a coarse page when the mapping arrives in one piece and takes 4 KiB when it does not. The
+helpers and their tests stay for whoever explains the firmware's answer.
+
+What this leaves, measured rather than assumed: a single registration tops out near 240 MiB because one
+CREATE_MKEY carries about 65,500 4 KiB addresses; about five of those can be held at once, some 1.2 GiB,
+before `CreateMemoryDescriptorFromClient` refuses; the pinned-byte ceilings and their entitlement are no
+longer what binds; and a device that stops serving now says why, which is how both of these were found.
+
+## 2026-09-21 — the page theory did not survive its own test, so the driver now carries its post-mortem
+
+Serving page requests from inside the command wait did not change the outcome: the sixth 240 MiB
+registration still ended in `'CMDT'`, with five held (1,200 MiB) and the pin already charged, so it is the
+CREATE_MKEY that stalls, not the pinning. Two rounds of that were enough — the missing piece was never a
+theory but a measurement, and a quarantined DEXT cannot log on this machine.
+
+`QueryRuntime` (ABI v3) therefore reports two more facts, and `mlx_limits` prints them as
+`commands: last_timeout_opcode=0x... page_requests_seen=...`:
+
+- **`pageRequestsSeen`** counts every PAGE_REQUEST event ever decoded. If it is zero when a command has
+  stalled, firmware never asked for ICM pages and the page path is not the fault at all; if it is non-zero,
+  the question becomes whether the answer arrived in time.
+- **`lastCmdTimeoutOpcode`** names the command that gave up, so "something timed out" stops being a guess.
+
+The two changes from the page theory stay, because both are correct regardless of what the next run says: a
+command wait that polls the async EQ and drains page requests answers firmware in a window where nothing
+else does, and a command that has not answered gets one page-served second chance before the device is
+fenced for every client on it.
+
+## 2026-09-20 (fourth hardware run) — the wedge had a name: firmware was waiting for pages
+
+The quarantine reason added an hour earlier answered the question on its first use. Five 240 MiB
+registrations held fine (1,200 MiB pinned, released cleanly); the sixth returned `EIO` and
+`mlx_limits` then read `quarantine: ACTIVE reason=0x434d4454 'CMDT' retained=2 objects / 240 MiB
+bme_fenced=1` — a **firmware command timeout**, not a memory or quota refusal.
+
+That is the mlx5 trap: a CREATE_MKEY describing 240 MiB at 4 KiB needs 61,440 translation entries, and
+firmware asks for the ICM pages to hold them through a PAGE_REQUEST event **while the command it is already
+working on is outstanding**. Nothing answered during that window — `DrainPendingPageRequests` was only
+called from bring-up, reset and the runtime-page gate — so firmware waited for pages, the driver waited for
+firmware, and five seconds later the command timed out and quarantined the device. Every unexplained "the
+card is healthy and refuses every new object" of the last two days was this.
+
+The command wait now services page requests: `MlxPCIDriver::ServicePageRequests()` drains them, called
+from the wait loop on every other slept millisecond and never for MANAGE_PAGES itself. It cannot deadlock
+on the command it is waiting for, because MANAGE_PAGES has had its own command slot since the slot work of
+2026-09-08, and the drain is already nested-safe.
+
+Also: `Tests/test_abi_properties.c` now expects the runtime response at 136 bytes and ABI version 2, which
+is what the release build's `check-host` caught before it would have shipped.
+
+## 2026-09-20 (third hardware run) — what actually bounds a registration, and a device that can say why it stopped
+
+Driver 0.554 measured the thing the earlier rounds could only argue about. `MELONDMA_MR_VERBOSE=1` prints
+the page the driver described each registration with, and the answer is 4 KiB every time: **128 MiB
+registers as 32,768 entries, 240 MiB as 61,440, and 256 MiB is refused**, because one CREATE_MKEY carries
+about 65,500 addresses. Coarse pages never engage on this bench, and not because of the code added last
+round: firmware needs the client address and the IOVA the IOMMU hands out to share their offset inside the
+page, and a plain mapping on this machine is congruent only at 4 KiB. So the working single-MR ceiling here
+is about 240 MiB, set by the command mailbox, not by anyone's pinned budget. Forcing the client address to
+2 MiB made it worse, not better (128 MiB then failed too), which is the clearest evidence that the
+constraint is congruence rather than alignment.
+
+Holding several at once works: **five 240 MiB registrations, 1,200 MiB pinned together**, and the sixth was
+refused by `CreateMemoryDescriptorFromClient` with `kIOReturnUnsupported` — as is any single range of
+2 GiB. A consumer that wants a multi-gigabyte arena registered therefore registers it in pieces of about
+240 MiB, and something near 1.2 GiB per user client is where this platform stops.
+
+**The device can now say why it stopped serving.** Two of these runs ended with the card healthy by every
+counter, answering queries, and refusing every new object with `kIOReturnNotReady` — a DMA quarantine, whose
+reason only ever went to `IOLog`, which does not reach the unified log on this Mac. `EnterDmaQuarantine`
+now records its four-character reason and the time, `QueryRuntime` reports both (runtime ABI v2), and
+`mlx_limits` prints the pinned totals and `quarantine: ACTIVE reason=0x... 'MRTO' retained=...`. The next
+wedge will name itself instead of being guessed at.
+
+## 2026-09-20 (second hardware run) — a refusal must stay a refusal
+
+With driver 0.553 (large pages for fragmented mappings, the token-slot guard) `mlx_pin_probe` still
+registered 256 MiB and refused more, and the run ended with the card healthy by every counter but answering
+`alloc_pd` with `kIOReturnNotReady` again. Three facts came out of it.
+
+**A single registration above about 1 GiB is not ours to give.** `CreateMemoryDescriptorFromClient` answers
+`kIOReturnUnsupported` for a 2 GiB range, so one MR over a 2 GiB arena cannot be built on this platform
+however the driver describes it. Anything larger has to be several registrations.
+
+**The fallback composition, not the refusal, is what took the device down.** An indirect (KLM) mkey is
+unusable until a UMR on a live QP activates it, and `verbs_compat`'s fallback builds one from children while
+holding no QP at all. A composition that fails half-built leaves MRs the client then cannot deregister, and
+that path ends in `EnterDmaQuarantine`. It is now opt-in (`MELONDMA_INDIRECT_MR=1`): by default a
+registration too large for one key is refused outright, and the caller registers in pieces. A refusal that
+leaves the device working is worth more than a composition that sometimes does not.
+
+**The driver now says how it described a registration.** `mlx_reg_mr_resp`'s reserved word carries the MTT
+page shift (12 = 4 KiB, 21 = 2 MiB), the shim passes it on in `rdma_mr_attr_resp.page_shift`, and
+`MELONDMA_MR_VERBOSE=1` prints it per registration. Whether coarse pages engaged for a given buffer is the
+one thing these runs could not tell us, because a DEXT's `IOLog` does not reach the unified log on this
+machine. `tools/mlx_pin_probe.c` also aligns its buffer to 2 MiB now, since a coarse page can only describe
+a mapping whose segments share the client address's offset within that page.
+
+## 2026-09-20 (after the first hardware run) — large pages for fragmented mappings, and never quarantine over a bookkeeping slot
+
+The raised ceiling was not enough on its own: with 8 GiB allowed, `build/mlx_pin_probe` still registered
+256 MiB and refused 1 GiB. Two things were in the way, and the second one took the card out of service.
+
+**A fragmented mapping was always described at 4 KiB.** `RegMR` picked a coarse MTT page only when the
+IOVA came back as one range; anything else fell back to `MLX_MTT_PAGE_SHIFT`, so 1 GiB needed 262,144 page
+addresses and 2 GiB needed 524,288, while one CREATE_MKEY carries about 65,500 (`MLX_CMD_MAX_INPUT_SIZE`
+is 524,304 bytes). Every large registration therefore failed with `kIOReturnNoSpace` (E2BIG to the client)
+however much the client was allowed to pin. A DART mapping arrives as up to 32 segments, and a segmented
+mapping can use a large page whenever each segment carries the same page offset as the client address it
+maps and each segment but the last ends on a page boundary — the same rule MCDMA describes for its own
+registrations. `mlxPickSegmentMttPageShift` and `mlxBuildSegmentPasShift` (both in `MlxSafety.hpp`, both
+host-tested in `Tests/test_safety.cpp`) do that, and `RegMR` now asks for the largest page either kind of
+mapping allows. At 2 MiB pages a 2 GiB buffer needs 1,024 entries instead of 524,288.
+
+**A registration that could not be named took the whole device down.** A client has 512 token slots per
+object type. `RegMR` created the MR first and asked for a token afterwards; when none was left it had to
+undo the registration, and `DeregMR` failing there calls `EnterDmaQuarantine`, which fences bus mastering
+and leaves the card serving nobody until a reset. That is what happened during the first run of this
+work: the userspace fallback was still chunking a 1 GiB buffer into ~1.9 MiB children, ran past 512 MRs,
+and the device went to quarantine — healthy by every counter (`health=0`, HCA clock exact), answering
+queries, refusing every `alloc_pd` with `kIOReturnNotReady`. Both `RegMR` and `RegMRIndirect` now check for
+a free slot before they create anything, so the client gets `kIOReturnNoResources` and the device keeps
+working. The undo path stays as the backstop it was meant to be.
+
+**The userspace fallback was also badly sized.** `RDMA_MAX_DIRECT_MR_BYTES` was 480 x 4 KiB, capping a
+fragmented registration at about 450 MiB no matter what the pinned budget said; it is now 192 MiB, which is
+what one CREATE_MKEY can describe with room to spare, and `verbs_compat` falls back to the chunked
+composition on `ENOMEM` as well as `E2BIG` (both mean "too large in one piece"). With large pages in the
+driver this path should now be rare rather than the rule.
+
+## 2026-09-20 — pinned-memory ceiling for entitled clients, and what inline is worth
+
+**Inline on a one-sided write is worth 2.4 us on this link, and it already worked.** The provider has
+accepted `IBV_SEND_INLINE` on RDMA_WRITE and RDMA_WRITE_WITH_IMM for a while (`mlxEncodeRcInlineWqe`
+encodes ctrl + raddr + inline segment), so the payload rides in the WQE and the card never DMA-reads it
+through the Thunderbolt tunnel. Measured Mac -> Spark with `tools/mlx_lat`, 3,000 iterations, MTU 1024,
+median of three runs: a 64-byte WRITE takes **4.04 us inline against 6.42-6.50 us**, an 8-byte WRITE
+**3.88-3.96 against 6.38-6.50**; the post itself drops from 0.75 to 0.46-0.50 us and the completion wait
+from 5.75 to 3.46. That is the tunnel's DMA read (about 2.2 us) removed, and it is why both split-inference
+daemons should inline their 8-byte control words. Ash Hart's MCDMA implements inline for RDMA but has it
+marked as not yet exercised on hardware; this is the number it is worth on a Thunderbolt path.
+
+**An entitled client may now pin more than 512 MiB.** The per-client ceiling was a flat
+`MLX_UC_PINNED_BYTES_PER_CLIENT` of 512 MiB and the device ceiling 1 GiB, and neither moved with
+`com.melondma.rdma.entitlement`, which raises the QP/CQ/MR/MW counts. A consumer that registers its
+destination arena once — so the card writes straight into it instead of into staging windows that are then
+copied — pins that arena for its lifetime, and those arenas are of the order of gigabytes (the GLM-5.3
+handoff daemon maps 2 GiB of shared memory; a KV transport's ring is comparable). So an entitled client now
+gets `MLX_UC_PINNED_BYTES_PER_CLIENT_ENTITLED` (8 GiB), ordinary clients keep 512 MiB, and the device
+ceiling rises to 16 GiB, which only bounds every client together. `QueryRuntime` reports the client's own
+effective limit, so `ibv_query_device`'s `max_mr_size` and the MR cache follow it.
+
+**The MR cache is now capped on its own.** It sized itself at three quarters of the client's pinned budget,
+which with the new ceiling would have let deregistered regions hold 6 GiB wired. It is capped at 384 MiB
+(`MELONDMA_MR_CACHE_MB` overrides), because a client trusted with a large budget wants it for the arena it
+is registering, not for regions it has already released.
+
+**`tools/mlx_pin_probe.c`** registers a list of sizes and prints the reported ceilings with the outcome of
+each; `build/mlx_pin_probe` is signed with the entitlement, so running it unsigned is the ordinary-client
+case and running it as built is the entitled one.
 
 ## 2026-09-19 — v0.7.0: device identity, rdma-core device attributes, MRRS control, mcdma-dsv41 backend
 
@@ -430,7 +1192,7 @@ another card, re-validating the standard capture on a SIP-on machine.
 ## 2026-09-08 — Apple DEXT parity: cache line, board id, UAR geometry
 
 Source: the decompiled `com.apple.DriverKit-AppleEthernetMLX5.dext` under
-the local Apple reference, cross-checked field by field against `mlx5_ifc.h` on the
+reference notes, cross-checked field by field against `mlx5_ifc.h` on the
 Spark, then measured on the card at DEXT 0.482.
 
 **`cache_line_128byte` is now set.** Apple propagates this cap from the max caps in
@@ -797,7 +1559,7 @@ accident:
    the identifier as an argument for exactly that, since a deactivation request must
    name what is actually installed and that is no longer this bundle's own id:
    `mlx_activate --deactivate com.mlx5.rdma.dext`. If sysextd refuses it because the
-   installing app's identifier changed too, `systemextensionsctl uninstall 2B387C58L7
+   installing app's identifier changed too, `systemextensionsctl uninstall <TEAM_ID>
    com.mlx5.rdma.dext` is the fallback.
 
 `make dext`, `make check-host` and the Swift loader all build; the stale
@@ -1066,7 +1828,7 @@ timer tick.
 
 ## 2026-09-08 (Apple parity) — queue counters and identity GUIDs
 
-Two of the four facilities still missing vs Apple's DEXT, both read-only, both in
+Two of the four facilities still unimplemented relative to Apple's DEXT, both read-only, both in
 one pass because they touch the same files.
 
 **Per-vport queue counters** (`vPortQueryQCounter`). Cheaper than the plan said: the
@@ -1212,8 +1974,8 @@ PCAM/MCAM/QCAM, and port and link management including PFC.
 
 ## 2026-09-08 (Apple parity) — the userspace provider read against the code
 
-Second reference: the decompilation of Apple's `libmlx5.dylib` data path in
-the local Apple reference `RDMA-BUFFER-PATH.md`. Its five actionable points had been copied
+Second reference: analysis of Apple's `libmlx5.dylib` data path.
+Its five actionable points had been copied
 into the analysis as open items. Checking them against the source closes three and
 opens two, plus two facilities the reference names in passing that MelonDMA does not have.
 
@@ -1339,7 +2101,7 @@ completion at all.
 ## 2026-09-09 — cross-machine UD and SRQ peer tests PASS (Spark)
 
 Both §2.5 peer gates now run over the wire, not just loopback. Connection made through
-`ssh spark` (mDNS `spark-a1a3.local`; the Spark's RoCE port is `rocep1s0f1`, GID
+`ssh spark` (the Spark's RoCE port is `rocep1s0f1`, GID
 `192.168.200.2` on `mac-rdma-bond`). The standard rdma-core `ud_pingpong`/`srq_pingpong`
 were built against the compat layer with the macOS patches now kept in
 `tools/macos_endian_shim.h` and `tools/mlx_pingpong_roce_shim.c`.

@@ -60,6 +60,7 @@ struct MlxHcaCaps {
     bool     uar4k;
     uint16_t logUarPageSize;
     uint32_t deviceFrequencyKhz;  /* internal timer rate; 0 when unreported */
+    bool     tempWarnEvent;       /* TEMP_WARN_EVENT may be subscribed */
     uint32_t uarPageSize;    /* bytes; the one value the UAR/BF math uses */
     bool     cacheLine128;   /* firmware told the host line is 128 bytes */
     uint8_t  logBfRegSize;

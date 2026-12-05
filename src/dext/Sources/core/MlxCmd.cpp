@@ -16,8 +16,8 @@
  *   7. Double success gate: descriptor delivery status (bits [7:1]) AND
  *      firmware outbox status (REMEDIATION_PLAN §5.1, mlxP1ParseOutbox).
  *
- * MVP: single command slot (slot 0), polling completion. A
- * 32-slot bitmap + event-mode completion is a later optimization.
+ * MVP: single command slot (slot 0), polling completion; 32-slot bitmap +
+ * event-mode completion is supported in the full path.
  *
  * References: notes/08 (firmware command reference), notes/11 §2 (DriverKit
  * memory API).
@@ -628,13 +628,28 @@ MlxCmd::ExecOnSlot(uint32_t slot, uint32_t opcode, const void *in,
      * under a second. QUERY_VPORT_STATE died that way at bring-up and took the
      * device into DMA quarantine with it. Elapsed time cannot be fooled by
      * how, or whether, the wait actually sleeps. */
-    const uint64_t deadline = timeoutMs
+    uint64_t deadline = timeoutMs
         ? start + (uint64_t)timeoutMs * 1000000ULL : 0;
+    bool pagesRetried = false;
     while (true) {
         mlxMemoryBarrier();
         if (!(*(volatile uint8_t *)&lay->status_own & MLX_CMD_OWNER_HW)) break;
         if (deadline && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) {
+            /* One second chance before the device is fenced: hand firmware any
+             * pages it is waiting on and give the command the same timeout
+             * again. Quarantine costs every client on the card, so it is worth
+             * being sure the command is stuck rather than merely starved. */
+            if (!pagesRetried && opcode != MLX_CMD_OP_MANAGE_PAGES) {
+                pagesRetried = true;
+                (void)s->core->ServicePageRequests();
+                deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) +
+                           (uint64_t)timeoutMs * 1000000ULL;
+                MLX_LOG("opcode 0x%x has not answered in %u ms; served page requests and waiting again",
+                        opcode, timeoutMs);
+                continue;
+            }
             s->quarantined = true;
+            s->core->NoteCommandTimeout(opcode);
             MLX_LOG("opcode 0x%x timed out on slot %u; quarantined", opcode, slot);
             /* The firmware may still own both mailboxes and the command
              * slot. Do not free or reuse them, including for TEARDOWN_HCA. */
@@ -645,6 +660,13 @@ MlxCmd::ExecOnSlot(uint32_t slot, uint32_t opcode, const void *in,
          * milliseconds actually slept and its meaning is unchanged. */
         if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < spinDeadline) continue;
         waited++;
+        /* This loop used to serve firmware's page requests on every other
+         * slept millisecond, on the theory that a stalled CREATE_MKEY was
+         * waiting for ICM pages. The counter added for it says firmware never
+         * asked (page_requests_seen stayed 0 through a stall), so the only
+         * thing it did was put a second command in flight beside the one being
+         * waited on. The drain remains, once, after a command has already
+         * missed its deadline — see below. */
         __atomic_fetch_add(&s->spinFellThrough, 1, __ATOMIC_RELAXED);
         /* Sleep the same millisecond the poll always slept, but wake early
          * when the completion event arrives. The polled sleep remains the

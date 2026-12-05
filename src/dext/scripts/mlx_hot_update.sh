@@ -16,13 +16,27 @@ active_pid() {
         head -1 || true
 }
 
+# Only upgrade states mean a swap is stuck. "terminating for uninstall" and
+# "terminated waiting to uninstall on reboot" are left behind when the card is
+# unplugged or moved to another enclosure; they clear only on reboot, and
+# killing the live DEXT for them hands the card to AppleEthernetMLX5 with
+# nothing to bring ours back (2026-10-16).
 swap_stuck() {
     systemextensionsctl list 2>/dev/null | grep -i 'com.melondma.rdma.dext' |
-        grep -E 'terminating|waiting to upgrade' || true
+        grep -E 'terminating for upgrade|waiting to upgrade' || true
+}
+
+stale_uninstall() {
+    systemextensionsctl list 2>/dev/null | grep -i 'com.melondma.rdma.dext' |
+        grep -E 'for uninstall|waiting to uninstall' || true
 }
 
 recover_swap() {
     local pid i
+    if [ -n "$(stale_uninstall)" ]; then
+        echo "note: stale uninstall records (cleared on reboot), not touching the live DEXT:"
+        stale_uninstall
+    fi
     [ -z "$(swap_stuck)" ] && return 0
 
     echo "=== recovering stale DEXT swap ==="

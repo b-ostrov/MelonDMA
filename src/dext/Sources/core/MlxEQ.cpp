@@ -2,7 +2,7 @@
  * MlxEQ.cpp — Event Queue (DriverKit port).
  *
  * Reference: Linux core/eq.c, trimmed for DEXT.
- * CREATE_EQ encoding follows mlx5_ifc.h (notes/35).
+ * CREATE_EQ encoding matches mlx5_ifc.h layout.
  *
  * MVP: polling-driven dispatch (no MSI-X yet — intr=vector, poll the ring).
  * EQE is 64 bytes (mlx5_ifc_eqe_bits): event_type@byte1, event_sub_type@byte3,
@@ -14,6 +14,7 @@
 #include "MlxP1Encoding.hpp"   /* mlxP1SetEvent */
 #include "MlxP0Encoding.hpp"   /* mlxAppendMttPages */
 #include "MlxPCIDriver.h"
+#include "MlxHCA.hpp"          /* Caps().tempWarnEvent */
 #include "MlxUAR.hpp"
 #include "MlxIfcHelpers.hpp"   /* mlxSetBits / mlxGetBits */
 
@@ -166,6 +167,11 @@ MlxEQ::Init(MlxPCIDriver *core, uint32_t vector, bool completionOnly,
         mlxP1SetEvent(s->mask, MLX_EVENT_TYPE_SRQ_RQ_LIMIT);
         mlxP1SetEvent(s->mask, MLX_EVENT_TYPE_PORT_MODULE_EVENT);
         mlxP1SetEvent(s->mask, MLX_EVENT_TYPE_CQ_ERROR);
+        /* Only where the general caps advertise it: an event type the
+         * firmware does not know is a BAD_PARAM on CREATE_EQ, and this is the
+         * EQ the whole driver depends on. */
+        if (s->core && s->core->GetHCA() && s->core->GetHCA()->Caps().tempWarnEvent)
+            mlxP1SetEvent(s->mask, MLX_EVENT_TYPE_TEMP_WARN_EVENT);
     }
 
     return kIOReturnSuccess;
@@ -198,7 +204,7 @@ MlxEQ::CreateEQ(uint32_t *eqn)
 {
     if (!s || !eqn) return kIOReturnBadArgument;
 
-    /* CREATE_EQ IFC (mlx5_ifc.h): EQC@0x80, event mask@0x2c0, PAS@0x880. */
+    /* CREATE_EQ IFC: EQC@0x80, event mask@0x2c0, PAS@0x880. */
     uint8_t in[4096] = {};
     uint8_t out[64] = {};
     const uint32_t eqcOff   = 0x80 / 8;    /* 16 */

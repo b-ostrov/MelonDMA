@@ -8,17 +8,25 @@
       https://developer.apple.com/contact/request-entitlements/ and are NOT
       granted automatically by the paid Apple Developer Program membership.
       Both are required:
-        - transport.pci:        DEXT matches on IOPCIDevice 15b3:1015
+        - transport.pci:        DEXT matches on IOPCIDevice 15b3:1015 / 15b3:1017 / 15b3:1019
         - userclient-access:    belongs to each client executable, not the DEXT
       Team ID: <your Team ID> (Developer ID Application: <your name>)
     -->
 
-    <!-- Direct PCI BAR/MMIO/DMA/interrupt access to the ConnectX-4 Lx. -->
+    <!-- Direct PCI BAR/MMIO/DMA/interrupt access to ConnectX-4 Lx, ConnectX-5, and ConnectX-5 Ex. -->
     <key>com.apple.developer.driverkit.transport.pci</key>
     <array>
         <dict>
             <key>IOPCIMatch</key>
             <string>0x101515b3</string>
+        </dict>
+        <dict>
+            <key>IOPCIMatch</key>
+            <string>0x101715b3</string>
+        </dict>
+        <dict>
+            <key>IOPCIMatch</key>
+            <string>0x101915b3</string>
         </dict>
     </array>
 

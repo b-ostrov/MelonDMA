@@ -150,6 +150,14 @@ public:
     kern_return_t   PostUmrKlm(uint32_t qpn, uint32_t mrHandle,
                                const uint32_t *childHandles,
                                uint32_t childCount, uint64_t wrId);
+    /* Posts the host-MTT UMR WQE (mlxEncodeUmrMttWqe): activates a free MTT
+     * mkey and points firmware at its translation table through a data
+     * segment carrying the device's PA local-DMA lkey and the MTT IOVA. */
+    kern_return_t   PostUmrMtt(uint32_t qpn, uint32_t mkey, uint32_t accessFlags,
+                               uint32_t pd, uint64_t startAddr,
+                               uint64_t totalLen, uint32_t mttOctwords,
+                               uint32_t localDmaLkey, uint64_t mttIova,
+                               uint64_t wrId);
     kern_return_t   PostBindMW(uint32_t qpn, uint32_t mwKey, uint32_t origRkey,
                                uint32_t bindKey, uint32_t mrLkey, uint32_t accessFlags,
                                uint64_t addr, uint64_t length, uint64_t wrId);

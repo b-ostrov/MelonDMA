@@ -28,6 +28,7 @@
 
 #include <DriverKit/IOLib.h>
 #include <string.h>
+#include <time.h>          /* clock_gettime_nsec_np for link history */
 
 #include "MlxLog.hpp"
 #define MLX_LOG(fmt, ...)  IOLog("MlxRoCE: " fmt "\n", ##__VA_ARGS__)
@@ -56,6 +57,7 @@ struct MlxRoCE::State {
         uint32_t functionId;
         int32_t  numPages;
     } pageReqQueue[8];
+    uint32_t        pageRequestsSeen;   /* PAGE_REQUEST EQEs decoded, ever */
     uint32_t        pageReqHead;
     uint32_t        pageReqTail;
     bool            pageDrainActive;   /* reentrancy guard for drain */
@@ -65,6 +67,19 @@ struct MlxRoCE::State {
     kern_return_t   pageLastError;     /* first handler error */
     bool            pageErrorLatched;  /* error that affects health */
     bool            probingCaps;      /* internal PCAM/MCAM/QCAM bootstrap */
+    /* Link history, written by the EQ handler under eventLock. */
+    struct mlx_link_state_resp link;
+    /* Port MTU from PMTU, as an IB MTU enum (1=256 .. 5=4096) for RoCE
+     * payloads; 0 until PMTU has been read. */
+    uint8_t         activeIbMtu;
+    uint8_t         maxIbMtu;
+    /* Temperature: what bring-up configured, and TEMP_WARN history written by
+     * the EQ handler under eventLock. */
+    uint32_t        tempSensorCount;
+    uint32_t        tempFlags;          /* MLX_TEMP_* */
+    uint64_t        tempWarnEvents;
+    uint64_t        tempLastWarnNs;
+    uint64_t        tempWarnSensors;
 };
 
 MlxRoCE::MlxRoCE() : s(NULL) {}
@@ -138,6 +153,9 @@ MlxRoCE::Init(MlxPCIDriver *core, MlxHCA *hca)
             }
         }
     }
+
+    ConfigurePortMtu();
+    ConfigureTemperature();
 
     MLX_LOG("initialized");
     return kIOReturnSuccess;
@@ -251,7 +269,10 @@ MlxRoCE::AccessReg(uint16_t registerId, bool write, uint32_t argument,
 {
     if (!s || !s->core) return kIOReturnNotAttached;
     const MlxHcaCaps &caps = s->hca->Caps();
-    const bool known = registerId == MLX_REG_ID_PPCNT ||
+    const bool known = registerId == MLX_REG_ID_PMTU ||
+                       registerId == MLX_REG_ID_MTCAP ||
+                       registerId == MLX_REG_ID_MTMP ||
+                       registerId == MLX_REG_ID_PPCNT ||
                        registerId == MLX_REG_ID_MPEIN ||
                        registerId == 0x9051 || /* MPCNT */
                        registerId == MLX_REG_ID_PTYS ||
@@ -294,6 +315,222 @@ MlxRoCE::AccessReg(uint16_t registerId, bool write, uint32_t argument,
     IOFree(in, inSize);
     IOFree(out, outSize);
     return kr;
+}
+
+/* ---- port MTU ----
+ *
+ * Nothing used to program the port MTU. Firmware comes out of reset with
+ * PMTU admin = oper = 1522 (1500 plus 22 bytes of Ethernet header, VLAN tag
+ * and FCS), while QueryPort said 4096. A RoCE frame carrying more than 1024
+ * bytes does not fit in 1522, so every QP at path MTU 2048 or 4096 sent
+ * nothing at all and failed with RETRY_EXC some 15 s later. MTU 4096 had
+ * worked earlier only because a previous owner of the card left a larger
+ * PMTU behind. */
+
+/* Hardware MTU to aim for: a 9000-byte Ethernet MTU, which is what the
+ * Spark's mac-rdma-bond runs, plus the 22 bytes mlx5e adds (MLX5E_SW2HW_MTU).
+ * It is the frame size the peer has to accept too, so it is not raised to the
+ * card's 10000 maximum. */
+#define MLX_PORT_HW_MTU_TARGET 9022u
+#define MLX_PORT_HW_MTU_OVERHEAD 22u
+
+/* Largest IB MTU whose RoCE frame fits a port of `hwMtu`, as Linux's
+ * iboe_get_mtu works it out: the software MTU less GRH 40, UDP 8, BTH 12,
+ * XRC 4, AtomicETH 28 and ICRC 4 (include/rdma/ib_pack.h). */
+static uint8_t
+mlxRoceIbMtu(uint32_t hwMtu)
+{
+    if (hwMtu <= MLX_PORT_HW_MTU_OVERHEAD + 96u) return 0;
+    const uint32_t payload = hwMtu - MLX_PORT_HW_MTU_OVERHEAD - 96u;
+    return payload >= 4096 ? 5 : payload >= 2048 ? 4 : payload >= 1024 ? 3 :
+           payload >= 512 ? 2 : payload >= 256 ? 1 : 0;
+}
+
+/* PMTU (0x5003): local_port@0x08, max_mtu@0x20, admin_mtu@0x40,
+ * oper_mtu@0x60, 16 bits each (Spark mlx5_ifc_pmtu_reg_bits). */
+kern_return_t
+MlxRoCE::ReadPortMtu(uint16_t *maxMtu, uint16_t *adminMtu, uint16_t *operMtu)
+{
+    uint8_t reg[16] = {};
+    mlxSetBits(reg, 0x08, 8, 1);
+    kern_return_t kr = AccessReg(MLX_REG_ID_PMTU, false, 0, reg, sizeof(reg),
+                                 reg, sizeof(reg));
+    if (kr != kIOReturnSuccess) return kr;
+    if (maxMtu) *maxMtu = (uint16_t)mlxGetBits(reg, 0x20, 16);
+    if (adminMtu) *adminMtu = (uint16_t)mlxGetBits(reg, 0x40, 16);
+    if (operMtu) *operMtu = (uint16_t)mlxGetBits(reg, 0x60, 16);
+    return kIOReturnSuccess;
+}
+
+/* PAOS (0x5006): local_port@0x08, admin_status@0x14 (1 up, 2 down),
+ * ase@0x20 so firmware applies the admin status (Spark mlx5_ifc_paos_reg_bits,
+ * mlx5_set_port_admin_status). */
+kern_return_t
+MlxRoCE::SetPortAdminStatus(bool up)
+{
+    uint8_t reg[16] = {};
+    mlxSetBits(reg, 0x08, 8, 1);
+    mlxSetBits(reg, 0x14, 4, up ? 1 : 2);
+    mlxSetBits(reg, 0x20, 1, 1);
+    return AccessReg(MLX_REG_ID_PAOS, true, 0, reg, sizeof(reg), reg, sizeof(reg));
+}
+
+void
+MlxRoCE::RefreshPortMtu(uint16_t maxMtu, uint16_t operMtu)
+{
+    uint8_t maxIb = mlxRoceIbMtu(maxMtu);
+    __atomic_store_n(&s->maxIbMtu, maxIb ? maxIb : (uint8_t)5, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->activeIbMtu, mlxRoceIbMtu(operMtu), __ATOMIC_RELAXED);
+}
+
+/* Bring PMTU to MLX_PORT_HW_MTU_TARGET. Firmware normally applies a new
+ * admin MTU at once; when oper_mtu stays behind, the port is cycled down and
+ * up, which is how mlx5e has firmware pick it up on an open port. Runs at
+ * bring-up, before any client exists, so the link flap costs no traffic.
+ * A refusal is logged and bring-up goes on: the port then works at whatever
+ * MTU it has, and QueryPort reports that one rather than 4096. */
+void
+MlxRoCE::ConfigurePortMtu()
+{
+    uint16_t maxMtu = 0, adminMtu = 0, operMtu = 0;
+    if (ReadPortMtu(&maxMtu, &adminMtu, &operMtu) != kIOReturnSuccess) {
+        MLX_LOG("PMTU unreadable; port MTU left as firmware has it");
+        return;
+    }
+    uint16_t target = MLX_PORT_HW_MTU_TARGET;
+    if (maxMtu && target > maxMtu) target = maxMtu;
+    if (operMtu >= target && adminMtu >= target) {
+        RefreshPortMtu(maxMtu, operMtu);
+        MLX_LOG("PMTU max=%u admin=%u oper=%u: already at target, RoCE MTU %u",
+                maxMtu, adminMtu, operMtu, 128u << s->activeIbMtu);
+        return;
+    }
+
+    uint8_t reg[16] = {};
+    mlxSetBits(reg, 0x08, 8, 1);
+    mlxSetBits(reg, 0x40, 16, target);
+    kern_return_t kr = AccessReg(MLX_REG_ID_PMTU, true, 0, reg, sizeof(reg),
+                                 reg, sizeof(reg));
+    if (kr != kIOReturnSuccess) {
+        RefreshPortMtu(maxMtu, operMtu);
+        MLX_LOG("PMTU write of %u refused (0x%x); staying at oper=%u, RoCE MTU %u",
+                target, kr, operMtu, s->activeIbMtu ? 128u << s->activeIbMtu : 0u);
+        return;
+    }
+    const uint16_t before = operMtu;
+    (void)ReadPortMtu(&maxMtu, &adminMtu, &operMtu);
+    bool cycled = false;
+    if (operMtu != adminMtu) {
+        MLX_LOG("PMTU admin=%u but oper=%u: cycling the port", adminMtu, operMtu);
+        cycled = true;
+        if (SetPortAdminStatus(false) == kIOReturnSuccess) {
+            IOSleep(100);
+            (void)SetPortAdminStatus(true);
+        }
+        for (int waited = 0; waited < 5000; waited += 50) {
+            if (ReadPortMtu(&maxMtu, &adminMtu, &operMtu) == kIOReturnSuccess &&
+                operMtu == adminMtu)
+                break;
+            IOSleep(50);
+        }
+    }
+    RefreshPortMtu(maxMtu, operMtu);
+    MLX_LOG("PMTU oper %u -> %u (admin %u, max %u%s): RoCE MTU %u",
+            before, operMtu, adminMtu, maxMtu, cycled ? ", port cycled" : "",
+            s->activeIbMtu ? 128u << s->activeIbMtu : 0u);
+}
+
+/* ---- temperature ----
+ *
+ * MTCAP (0x9009): sensor_count = low 7 bits of dword 0, sensor_map at byte 8.
+ * MTMP (0x900A): sensor_index = low 12 bits of dword 0, temperature (s16) at
+ * byte 6, mte@0x40 mtr@0x41 + max_temperature at byte 10, tee@0x60 (2 bits:
+ * 1 = events) + temp_threshold_hi at byte 14, temp_threshold_lo at byte 18,
+ * sensor_name at bytes 24..31 (Spark mlx5_ifc). Units are 0.125 C, as mlx5
+ * hwmon converts them. On this ConnectX-4 Lx MTCAP lists one sensor, the ASIC;
+ * a passive DAC module has no sensor at all. */
+static int32_t
+mlxTempMilliC(const uint8_t *reg, uint32_t byteOffset)
+{
+    return (int32_t)(int16_t)mlxGetBits(reg, byteOffset * 8, 16) * 125;
+}
+
+/* Turn on max tracking (and reset it) and ask for TEMP_WARN events, keeping
+ * firmware's own thresholds. Read-modify-write, as mlx5 hwmon does: a write
+ * carries the threshold fields too. A refusal is logged and leaves the sensor
+ * readable as it was. */
+void
+MlxRoCE::ConfigureTemperature()
+{
+    uint8_t cap[16] = {};
+    if (AccessReg(MLX_REG_ID_MTCAP, false, 0, cap, sizeof(cap), cap, sizeof(cap)) ==
+        kIOReturnSuccess)
+        s->tempSensorCount = (uint32_t)mlxGetBits(cap, 0x19, 7);
+    uint8_t reg[32] = {};
+    if (AccessReg(MLX_REG_ID_MTMP, false, 0, reg, sizeof(reg), reg, sizeof(reg)) !=
+        kIOReturnSuccess) {
+        MLX_LOG("MTMP unreadable; temperature not reported");
+        return;
+    }
+    mlxSetBits(reg, 0x40, 1, 1);   /* mte: track the maximum */
+    mlxSetBits(reg, 0x41, 1, 1);   /* mtr: and start it from now */
+    mlxSetBits(reg, 0x60, 2, 1);   /* tee: generate TEMP_WARN events */
+    uint8_t ack[32] = {};
+    const bool wrote = AccessReg(MLX_REG_ID_MTMP, true, 0, reg, sizeof(reg),
+                                 ack, sizeof(ack)) == kIOReturnSuccess;
+    uint8_t now[32] = {};
+    if (AccessReg(MLX_REG_ID_MTMP, false, 0, now, sizeof(now), now, sizeof(now)) !=
+        kIOReturnSuccess)
+        memcpy(now, reg, sizeof(now));
+    uint32_t flags = 0;
+    if (mlxGetBits(now, 0x40, 1)) flags |= MLX_TEMP_MAX_TRACKING;
+    if (mlxGetBits(now, 0x60, 2) == 1) flags |= MLX_TEMP_EVENTS_ON;
+    if (s->hca && s->hca->Caps().tempWarnEvent) flags |= MLX_TEMP_EVENT_SUBSCRIBED;
+    s->tempFlags = flags;
+    const int32_t t = mlxTempMilliC(now, 6), hi = mlxTempMilliC(now, 14),
+                  lo = mlxTempMilliC(now, 18);
+    MLX_LOG("temperature: ASIC %d.%d C, %u sensor(s), firmware thresholds %d/%d C, "
+            "max tracking %s, TEMP_WARN %s%s", t / 1000, (t % 1000) / 100,
+            s->tempSensorCount, lo / 1000, hi / 1000,
+            (flags & MLX_TEMP_MAX_TRACKING) ? "on" : "off",
+            (flags & MLX_TEMP_EVENTS_ON) ? "requested" : "off",
+            (flags & MLX_TEMP_EVENT_SUBSCRIBED) ? " and subscribed" :
+                                                  " (not advertised by the caps)");
+    if (!wrote) MLX_LOG("MTMP write refused; sensor left as firmware set it");
+}
+
+kern_return_t
+MlxRoCE::QueryTemperature(struct mlx_temperature_resp *resp)
+{
+    if (!resp) return kIOReturnBadArgument;
+    if (!s || !s->eventLock) return kIOReturnNotReady;
+    uint8_t reg[32] = {};
+    kern_return_t kr = AccessReg(MLX_REG_ID_MTMP, false, 0, reg, sizeof(reg),
+                                 reg, sizeof(reg));
+    if (kr != kIOReturnSuccess) return kr;
+    memset(resp, 0, sizeof(*resp));
+    resp->sensorCount = s->tempSensorCount;
+    resp->flags = s->tempFlags;
+    resp->tempMilliC = mlxTempMilliC(reg, 6);
+    resp->maxMilliC = mlxTempMilliC(reg, 10);
+    resp->thresholdHiMilliC = mlxTempMilliC(reg, 14);
+    resp->thresholdLoMilliC = mlxTempMilliC(reg, 18);
+    for (int i = 0; i < 8; i++) {
+        const char ch = (char)reg[24 + i];
+        resp->name[i] = (ch >= 32 && ch < 127) ? ch : 0;
+    }
+    IOLockLock(s->eventLock);
+    resp->warnEvents = s->tempWarnEvents;
+    resp->lastWarnNs = s->tempLastWarnNs;
+    resp->warnSensors = s->tempWarnSensors;
+    IOLockUnlock(s->eventLock);
+    return kIOReturnSuccess;
+}
+
+uint8_t
+MlxRoCE::ActiveRoceMtu() const
+{
+    return s ? __atomic_load_n(&s->activeIbMtu, __ATOMIC_RELAXED) : 0;
 }
 
 /* PPCNT (0x5008) payload: swid[8] local_port[8] pnat[2] rsvd[8] grp[6],
@@ -383,7 +620,17 @@ MlxRoCE::QueryPort(struct mlx_query_port_resp *resp)
      * The raw value here is 320, i.e. 32 Gbit/s, which matches the Gen3 x4
      * tunnel ceiling of 31.5 exactly; the old `* 1000` reported 320 Gbit/s. */
     resp->activeSpeed = speed * 100;       /* 100 Mbps units → Mbps */
-    resp->maxMtu = 5;                      /* 4 KiB (RoCEv2 max MTU) */
+    /* RoCE MTUs from PMTU, re-read here because it is one command and the
+     * answer then cannot go stale. Firmware without a readable PMTU keeps the
+     * old claim of 4096 and an active MTU of 0, which clients read as
+     * "unknown". */
+    resp->maxMtu = 5;
+    uint16_t maxHw = 0, operHw = 0;
+    if (ReadPortMtu(&maxHw, NULL, &operHw) == kIOReturnSuccess) {
+        RefreshPortMtu(maxHw, operHw);
+        resp->maxMtu = s->maxIbMtu;
+        resp->activeMtu = s->activeIbMtu;
+    }
     uint8_t  ptys[64] = {};
     /* local_port=1, proto_mask=MLX_PTYS_EN(4): the Ethernet protocol view.
      * proto_mask=MLX_PTYS_IB(1) returns the IB fields and zeroes eth. */
@@ -471,6 +718,24 @@ MlxRoCE::QueueAsyncEvent(uint32_t eventType, uint32_t elementType, uint32_t elem
 }
 
 kern_return_t
+MlxRoCE::QueryLinkState(struct mlx_link_state_resp *resp) const
+{
+    if (!resp) return kIOReturnBadArgument;
+    if (!s || !s->eventLock) return kIOReturnNotReady;
+    IOLockLock(s->eventLock);
+    *resp = s->link;
+    IOLockUnlock(s->eventLock);
+    if (!resp->port) resp->port = 1;
+    return kIOReturnSuccess;
+}
+
+uint32_t
+MlxRoCE::PageRequestsSeen() const
+{
+    return s ? __atomic_load_n(&s->pageRequestsSeen, __ATOMIC_RELAXED) : 0;
+}
+
+kern_return_t
 MlxRoCE::DrainPendingPageRequests()
 {
     if (!s || !s->core->GetPages()) return kIOReturnNotReady;
@@ -546,6 +811,7 @@ MlxRoCE::HandleEvent(uint32_t type, void *eqe)
         break;
     }
     case MLX_EVENT_TYPE_PAGE_REQUEST: {
+        __atomic_fetch_add(&s->pageRequestsSeen, 1u, __ATOMIC_RELAXED);
         uint32_t funcId   = (uint32_t)mlxGetBits(e, 0x110, 16);
         int32_t  numPages = (int32_t)mlxGetBits(e, 0x120, 32);
         int sign = (numPages >= 0) ? 1 : -1;
@@ -585,9 +851,56 @@ MlxRoCE::HandleEvent(uint32_t type, void *eqe)
         break;
     }
     case MLX_EVENT_TYPE_PORT_STATE_CHANGE: {
-        uint32_t port = (uint32_t)mlxGetBits(e, 0x140, 4);
-        QueueAsyncEvent(MLX_EVENT_PORT_ACTIVE, MLX_ASYNC_ELEMENT_PORT,
-                        port ? port : 1);
+        /* event_sub_type is EQE byte 3 (mlx5_ifc_eqe_bits). Codes from the
+         * Spark's linux/mlx5/device.h: DOWN 1, ACTIVE 4, INITIALIZED 5,
+         * LID 6, PKEY 7, GUID 8, CLIENT_REREG 9. Every change used to be
+         * published as PORT_ACTIVE, so a client could not tell a link that
+         * dropped from one that came back.
+         *
+         * Down is recorded as in doubt and nothing else happens: no QP is
+         * moved, no MR touched, no quarantine. The DMA boundary is unaffected
+         * by the Ethernet side going away, and the objects are all valid when
+         * it returns (arXiv 2603.03736: absence alone does not distinguish
+         * delay from loss, and detection is not repair). */
+        const uint32_t port = (uint32_t)mlxGetBits(e, 0x140, 4);
+        const uint8_t subType = e[3];
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (subType == 1 || subType == 4) {
+            const bool down = subType == 1;
+            uint64_t outage = 0;
+            IOLockLock(s->eventLock);
+            struct mlx_link_state_resp *L = &s->link;
+            L->port = port ? port : 1;
+            L->lastChangeNs = now;
+            if (down) {
+                L->downEvents++;
+                if (L->state != MLX_LINK_IN_DOUBT) L->downSinceNs = now;
+                L->state = MLX_LINK_IN_DOUBT;
+            } else {
+                L->upEvents++;
+                if (L->state == MLX_LINK_IN_DOUBT && L->downSinceNs) {
+                    outage = now - L->downSinceNs;
+                    L->lastOutageNs = outage;
+                    if (outage > L->longestOutageNs) L->longestOutageNs = outage;
+                }
+                L->downSinceNs = 0;
+                L->state = MLX_LINK_UP;
+            }
+            IOLockUnlock(s->eventLock);
+            if (down)
+                MLX_LOG("port %u down: LIVE -> IN-DOUBT, QPs and MRs left as they are",
+                        port);
+            else if (outage)
+                MLX_LOG("port %u active: IN-DOUBT -> LIVE after %llu ms down",
+                        port, outage / 1000000ull);
+            else
+                MLX_LOG("port %u active", port);
+            QueueAsyncEvent(down ? MLX_EVENT_PORT_ERR : MLX_EVENT_PORT_ACTIVE,
+                            MLX_ASYNC_ELEMENT_PORT, port ? port : 1);
+        } else {
+            MLX_LOG("port %u change sub_type %u (not a link transition)",
+                    port, subType);
+        }
         break;
     }
     /* mlx5_ifc_qp_events_bits places qpn_rqn_sqn at event-data bit 0xc8,
@@ -649,6 +962,24 @@ MlxRoCE::HandleEvent(uint32_t type, void *eqe)
         case 3: MLX_LOG("module %u error, type 0x%02x", module, errorType); break;
         default: MLX_LOG("module %u unknown status 0x%02x", module, status); break;
         }
+        break;
+    }
+    case MLX_EVENT_TYPE_TEMP_WARN_EVENT: {
+        /* mlx5_eqe_temp_warning: sensor_warning_msb, sensor_warning_lsb, two
+         * big-endian 64-bit sensor bitmaps at the start of the event data.
+         * Recorded only: reading MTMP here would put a firmware command inside
+         * the EQ handler, which is what page requests are deferred to avoid.
+         * QueryTemperature reads the value that crossed. */
+        const uint64_t msb = mlxGetBits(e, 0x100, 64);
+        const uint64_t lsb = mlxGetBits(e, 0x140, 64);
+        uint64_t n = 0;
+        IOLockLock(s->eventLock);
+        n = ++s->tempWarnEvents;
+        s->tempLastWarnNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        s->tempWarnSensors = lsb;
+        IOLockUnlock(s->eventLock);
+        MLX_LOG("TEMPERATURE WARNING #%llu: sensors msb=0x%llx lsb=0x%llx over the "
+                "firmware threshold", n, msb, lsb);
         break;
     }
     case MLX_EVENT_TYPE_SRQ_CATAS_ERROR: {

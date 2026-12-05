@@ -1,7 +1,7 @@
 /*
  * MlxPCIDriver.iig — DriverKit DEXT PCI binding layer (core entry).
  *
- * The DEXT uses PCIDriverKit.framework's IOPCIDevice with MemoryRead/
+ * PCIDriverKit PCI binding layer for MelonDMA. Uses PCIDriverKit.framework's IOPCIDevice with MemoryRead/
  * Write32 and _CopyDeviceMemoryWithIndex for the BAR aperture, and
  * IOBufferMemoryDescriptor + IODMACommand for DMA.
  *
@@ -71,7 +71,24 @@ public:
     MlxFwPages *    GetPages() LOCALONLY { return fFwPages; }
     MlxRoCE *       GetRoCE()  LOCALONLY { return fRoCE; }
 
+    /* Live user clients. Each one points into fRoCE and the UAR pool, so
+     * Stop and Cleanup detach every client before freeing what it points at;
+     * a client's own Stop can arrive later, on its own queue. */
+    bool            RegisterClient(MlxUserClient *client) LOCALONLY;
+    void            UnregisterClient(MlxUserClient *client) LOCALONLY;
+    void            DetachClients() LOCALONLY;
+
     /* Firmware command shortcut (implemented by MlxCmd). */
+    /* Hand firmware the ICM pages it asked for while another command is still
+     * in flight. A large CREATE_MKEY makes firmware ask mid-command, and a
+     * request nobody answers stalls that very command. MANAGE_PAGES has its
+     * own command slot for exactly this. */
+    kern_return_t   ServicePageRequests() LOCALONLY;
+    /* Records which command gave up, for QueryRuntime: a quarantined device
+     * that cannot log has to carry its own post-mortem. */
+    void            NoteCommandTimeout(uint32_t opcode) LOCALONLY;
+    /* (stage << 24 | kern_return) of the last failed large registration. */
+    void            NoteMrFailure(uint32_t packed) LOCALONLY;
     kern_return_t   Exec(uint32_t opcode, const void *in, uint32_t inSize,
                          void *out, uint32_t outSize, uint32_t timeoutMs) LOCALONLY;
 

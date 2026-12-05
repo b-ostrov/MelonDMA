@@ -113,10 +113,26 @@ enum {
     MLX_UC_FEATURE_UC              = 1u << 18,
 };
 
-/* Conservative, explicit policy for small-memory Macs, not firmware limits. */
+/* Conservative, explicit policy for small-memory Macs, not firmware limits.
+ *
+ * An ordinary client keeps the 512 MiB it always had. A client signed with
+ * com.melondma.rdma.entitlement is trusted with more, because the designs that
+ * need it are the ones that avoid copies: a consumer that registers its
+ * destination arena once and has the card write straight into it pins that
+ * arena for its lifetime, and arenas of a few GiB are what split-inference
+ * transports actually use (the GLM-5.3 handoff daemon maps a 2 GiB shared
+ * region; a KV transport's ring is of the same order). Under the old ceiling
+ * such a client had to register in pieces or copy through a staging buffer,
+ * which is the cost the registration was meant to remove.
+ *
+ * The device ceiling is not a second policy on the same thing: it only bounds
+ * how much wired memory every client together may hold, so it has to be larger
+ * than one entitled client's share. Pinned pages are wired and never swap, so
+ * both numbers stay far below the memory of the Macs this driver runs on. */
 #define MLX_UC_PINNED_BYTES_PER_CLIENT (512ULL * 1024 * 1024)
-#define MLX_UC_PINNED_BYTES_PER_DEVICE (1024ULL * 1024 * 1024)
-#define MLX_RUNTIME_VERSION 1u
+#define MLX_UC_PINNED_BYTES_PER_CLIENT_ENTITLED (8ULL * 1024 * 1024 * 1024)
+#define MLX_UC_PINNED_BYTES_PER_DEVICE (16ULL * 1024 * 1024 * 1024)
+#define MLX_RUNTIME_VERSION 4u
 struct mlx_runtime_resp {
     uint32_t version, size;
     uint64_t deviceEpoch;
@@ -126,6 +142,25 @@ struct mlx_runtime_resp {
     uint64_t irqCompletionEqes, timerCompletionEqes, lastCompletionIrqNs;
     uint32_t quarantined, bmeFenced;
     uint32_t completionEqReady, completionIrqProven;
+    /* Why DMA was quarantined, as the four-character code EnterDmaQuarantine
+     * was called with ('MRTO', 'ASYN', 'P2DB', 'CEQ'/'EQD' + eqn), and when.
+     * A DEXT's IOLog does not reach the unified log on the development Mac, so
+     * without this a quarantined device can only be guessed at: it answers
+     * queries, reports health, and refuses every new object as NotReady. */
+    uint32_t quarantineReason;
+    /* The command that gave up, whether firmware had asked for ICM pages by
+     * then, and how many pages the driver has given firmware in total: a
+     * stalled CREATE_MKEY waiting for pages and one the firmware never
+     * answered look identical from outside without these. */
+    uint32_t lastCmdTimeoutOpcode;
+    uint32_t pageRequestsSeen;
+    uint32_t pagesGranted;
+    /* Stage (high byte) and kern_return of the last large registration that
+     * failed: the host-MTT + UMR path has a dozen ways to end in the same
+     * code, and a driver that cannot log has to answer this itself. */
+    uint32_t lastMrFailure;
+    uint32_t rsvd1;
+    uint64_t quarantineAtNs;
 };
 
 struct mlx_query_abi_resp {
@@ -464,6 +499,60 @@ static_assert(sizeof(struct mlx_hca_clock_resp) == 24,
               "mlx_hca_clock_resp ABI mismatch");
 #endif
 
+/* Link state as the port-change events have reported it. A link that went
+ * down is in doubt, not dead: queue pairs and memory registrations are left
+ * exactly as they were, an RC QP rides out any outage shorter than its retry
+ * budget, and one that outlasts it errors with RETRY_EXC and needs a QP reset,
+ * never a re-registration. Times are CLOCK_UPTIME_RAW nanoseconds. */
+enum {
+    MLX_LINK_UNKNOWN  = 0,   /* no port-change event since the driver started */
+    MLX_LINK_UP       = 1,
+    MLX_LINK_IN_DOUBT = 2,   /* firmware reported the port down */
+};
+struct mlx_link_state_resp {
+    uint32_t  port;
+    uint32_t  state;            /* MLX_LINK_* */
+    uint64_t  downEvents;
+    uint64_t  upEvents;
+    uint64_t  downSinceNs;      /* start of the current outage, 0 when up */
+    uint64_t  lastOutageNs;     /* length of the last outage that ended */
+    uint64_t  longestOutageNs;
+    uint64_t  lastChangeNs;
+};
+#if defined(__cplusplus)
+static_assert(sizeof(struct mlx_link_state_resp) == 56,
+              "mlx_link_state_resp ABI mismatch");
+#endif
+
+/* ASIC temperature from MTMP sensor 0, in milli-degrees Celsius. maxMilliC is
+ * the highest reading since the driver enabled max tracking at bring-up (MTMP
+ * mte, reset with mtr). thresholdHi/Lo are firmware's: with events enabled
+ * (MTMP tee) crossing the high one raises TEMP_WARN_EVENT, which re-arms below
+ * the low one. warnEvents counts those events since the driver started;
+ * warnSensors is the sensor bitmap the last one named. Read-only, no
+ * diagnostic entitlement needed. */
+struct mlx_temperature_resp {
+    uint32_t  sensorCount;        /* MTCAP sensor_count, 0 if unreadable */
+    uint32_t  flags;              /* MLX_TEMP_* */
+    int32_t   tempMilliC;
+    int32_t   maxMilliC;
+    int32_t   thresholdHiMilliC;
+    int32_t   thresholdLoMilliC;
+    uint64_t  warnEvents;
+    uint64_t  lastWarnNs;         /* CLOCK_UPTIME_RAW, 0 = never */
+    uint64_t  warnSensors;
+    char      name[8];            /* MTMP sensor_name, NUL-padded */
+};
+enum {
+    MLX_TEMP_MAX_TRACKING  = 1u << 0,   /* MTMP mte is on */
+    MLX_TEMP_EVENTS_ON     = 1u << 1,   /* MTMP tee asks for events */
+    MLX_TEMP_EVENT_SUBSCRIBED = 1u << 2,/* TEMP_WARN is in the async EQ mask */
+};
+#if defined(__cplusplus)
+static_assert(sizeof(struct mlx_temperature_resp) == 56,
+              "mlx_temperature_resp ABI mismatch");
+#endif
+
 struct mlx_cc_stats_req {
     uint32_t  priority;     /* 0..7 */
     uint32_t  clear;        /* 1 = zero the accumulators after reading */
@@ -769,6 +858,8 @@ enum {
     kMlxUCMethodCCStats       = 0x1072,  /* DCQCN status + counters */
     kMlxUCMethodQueryQCounters = 0x1073,
     kMlxUCMethodQueryHcaClock  = 0x1074, /* per-vport queue counters */
+    kMlxUCMethodQueryLinkState = 0x1075, /* port up/down history from EQ events */
+    kMlxUCMethodQueryTemperature = 0x1076, /* ASIC temperature, MTMP + TEMP_WARN */
 
     /* ===== firmware management (used by mlxconfig/mlxup/mlxlink) ===== */
     kMlxUCMethodAccessReg     = 0x1080,   /* ACCESS_REG register read/write */
@@ -1556,7 +1647,9 @@ struct mlx_query_port_resp {
     uint8_t   linkLayer;        /* see MlxLinkLayer: 1=IB 2=Ethernet */
     uint8_t   portState;        /* 0=down 1=up */
     uint8_t   gidType;          /* 2=RoCEv2 */
-    uint8_t   rsvd;
+    /* Largest RoCE path MTU the port's PMTU oper_mtu carries, IB enum
+     * 1=256 .. 5=4096. Was reserved: 0 from an older DEXT means unknown. */
+    uint8_t   activeMtu;
     uint32_t  activeSpeed;      /* Mbps (QUERY_VPORT_STATE max_tx_speed, 100 Mbps units) */
     uint32_t  linkSpeedMbps;    /* PTYS eth_proto_oper decoded, 0 = unknown */
     uint32_t  maxMtu;
@@ -1713,7 +1806,10 @@ struct mlx_reg_mr_resp {
     uint32_t  mrHandle;
     uint32_t  lkey;
     uint32_t  rkey;
-    uint32_t  rsvd;
+    /* MTT page shift the driver described this registration with (12 = 4 KiB,
+     * 21 = 2 MiB). A large buffer only fits one CREATE_MKEY on coarse pages,
+     * so this is what says whether it did; it used to be a reserved word. */
+    uint32_t  pageShift;
     uint64_t  iova;          /* registered userspace VA used in WQE SGEs */
 };
 

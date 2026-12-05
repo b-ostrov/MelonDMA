@@ -29,7 +29,7 @@
 #define MLX_LOG(fmt, ...)  IOLog("MlxCC: " fmt "\n", ##__VA_ARGS__)
 #define MLX_DBG(fmt, ...)  MLX_DBGLOG("MlxCC: " fmt, ##__VA_ARGS__)
 
-/* mlx5_ifc bit offsets. */
+/* mlx5_ifc bit offsets (mlx5_ifc.h). */
 enum {
     MLX_CC_PROTOCOL_ROCE_ECN_RP = 0x1,   /* RoCEv2 ECN reaction point (DCQCN) */
     MLX_CC_QUERY_CTX_BIT        = 0x80,  /* query_cong_params_out.congestion_parameters */

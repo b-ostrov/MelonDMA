@@ -19,13 +19,13 @@
 	<key>CFBundlePackageType</key>
 	<string>DEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.550</string>
+	<string>0.603</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>DriverKit</string>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>0.550</string>
+	<string>0.603</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>MlxPCIDriver</key>
@@ -37,7 +37,7 @@
 			<key>IOClass</key>
 			<string>IOUserService</string>
 			<key>IOPCIMatch</key>
-			<string>0x101515b3</string>
+			<string>0x101515b3 0x101715b3 0x101915b3</string>
 			<key>IOPCITunnelCompatible</key>
 			<true/>
 			<key>IOProbeScore</key>

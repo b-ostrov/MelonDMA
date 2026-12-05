@@ -1,6 +1,7 @@
 /*
  * MlxUserClient.iig — DriverKit user client (app ↔ DEXT boundary).
  *
+ * PCIDriverKit IOUserClient boundary for MelonDMA.
  * The selector table and POD ABI structs live in MlxUCIO.h (shared with
  * userspace). The kext used IOExternalMethodDispatch + OSArray/OSData ownership
  * tracking; the DEXT version uses IOUserClientMethodDispatch + the same
@@ -47,6 +48,13 @@ public:
 
 private:
     void Cleanup() LOCALONLY;
+public:
+    /* Called by MlxPCIDriver before it frees the verbs objects and UAR pool
+     * this client points into. Afterwards every method refuses. The client's
+     * doorbell bundle is handed back through bundleOut: the driver frees it
+     * after fRoCE->Free(), because QP teardown still reads its DB records. */
+    void DetachFromCore(void **bundleOut) LOCALONLY;
+private:
     void ReleaseOwnedResources() LOCALONLY;
 
     /* Debug interface dispatch (mlx_probe, notes/35). */

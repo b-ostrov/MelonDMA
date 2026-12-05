@@ -47,6 +47,7 @@ struct MlxFwPages::State {
     /* Page accounting (diagnostics). */
     uint32_t        hostAllocated;   /* state==ALLOCATED */
     uint32_t        firmwareOwned;   /* state==GIVEN */
+    uint32_t        pagesGranted;    /* cumulative successful GIVE pages, ever */
     uint32_t        ambiguousOwned;  /* state==GIVE_PENDING/QUARANTINE */
     uint32_t        returnedCount;   /* state==RETURNED */
     uint32_t        negativeTakeRequests; /* firmware PAGE_REQUEST n < 0 */
@@ -259,6 +260,7 @@ MlxFwPages::ManagePages(uint16_t op, uint32_t *indices, uint32_t count,
                 s->pages[idx].functionId = functionId;
                 if (s->ambiguousOwned) s->ambiguousOwned--;
                 s->firmwareOwned++;
+                s->pagesGranted++;
             } else if (kr == kIOReturnTimeout) {
                 s->pages[idx].state = MLX_FW_PG_QUARANTINE;
                 s->quarantined = true;
@@ -1051,6 +1053,16 @@ MlxFwPages::GetFirmwareOwned() const
         if (s->inUse[i] && s->pages[i].state == MLX_FW_PG_GIVEN) c++;
     IOLockUnlock(s->lock);
     return c;
+}
+
+uint32_t
+MlxFwPages::GetPagesGranted() const
+{
+    if (!s) return 0;
+    IOLockLock(s->lock);
+    uint32_t value = s->pagesGranted;
+    IOLockUnlock(s->lock);
+    return value;
 }
 
 uint32_t

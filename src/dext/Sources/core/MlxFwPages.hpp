@@ -27,10 +27,10 @@
 class MlxPCIDriver;
 
 #define MLX_FW_PAGE_SIZE_BYTES  4096
-#define MLX_FW_MAX_PAGES       16384
+#define MLX_FW_MAX_PAGES       32768     /* 128 MiB: headroom for CX-5 init + runtime ICM */
 #define MLX_FW_CHUNK_SIZE      0x20000   /* 128 KiB — Apple FwPage buffer */
 #define MLX_FW_CHUNK_ALIGN     0x4000    /* 16 KiB alignment */
-#define MLX_FW_MAX_RUNTIME_EXTENTS 8
+#define MLX_FW_MAX_RUNTIME_EXTENTS 16
 
 /* Page ownership state */
 enum {
@@ -109,6 +109,10 @@ public:
 
     /* Page accounting (for diagnostics). */
     uint32_t        GetFirmwareOwned() const;
+    /* Cumulative pages given to firmware (successful MANAGE_PAGES GIVE), ever.
+     * Paired with MlxRoCE::PageRequestsSeen: if firmware asked for ICM pages
+     * (seen > 0) and this stayed 0, the driver never answered. */
+    uint32_t        GetPagesGranted() const;
     uint32_t        GetAmbiguousOwned() const;
     uint32_t        GetOutstandingOwned() const;
     uint32_t        GetHostAllocated() const;

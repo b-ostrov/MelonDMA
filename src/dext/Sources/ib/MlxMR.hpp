@@ -45,6 +45,14 @@ struct MlxMRContext {
     uint32_t    boundQpn;
     IOMemoryDescriptor *fMemDesc;
     MlxDMAReq    dma;
+    /* Host-MTT (large-MR) path: the MTT lives in a DEXT-owned DMA buffer
+     * referenced by the UMR WQE's data segment. mttMem/mttDma keep the
+     * mapping alive for the MR lifetime; DeregMR releases them. */
+    IOBufferMemoryDescriptor *mttMem;
+    IODMACommand             *mttDma;
+    uint64_t                  mttIova;
+    uint32_t                  mttBytes;
+    bool                      hostMtt;
 };
 
 class MlxMR {
@@ -87,6 +95,24 @@ private:
                                   uint32_t *mkey, uint32_t *lkey,
                                   uint32_t *rkey);
     kern_return_t   CmdDestroyMKey(uint32_t mkey);
+
+    /* Internal UMR machinery for the host-MTT large-MR path, one set per
+     * protection domain, created on first use. A UMR may only modify an mkey
+     * that shares the posting QP's PD, and this card ignores an attempt to
+     * move a key's PD by UMR (see the changelog), so the QP that publishes a
+     * client's MTT has to live in that client's domain. Each set is a PA
+     * (local DMA) mkey, an internal CQ and an RC QP in RTS; the loopback
+     * RoCEv2 GID is shared by all of them. */
+    kern_return_t   EnsureUmrState(uint32_t pd, int *slotOut);
+    kern_return_t   EnsureUmrGid();
+    /* Records the stage a large registration failed at; see MlxMR.cpp. */
+    void            NoteStage(uint32_t stage, kern_return_t kr);
+    void            TeardownUmrState();
+    /* Post one host-MTT UMR and wait for its completion on the internal CQ. */
+    kern_return_t   UmrPostAndPoll(int slot, uint32_t mkey, uint32_t accessFlags,
+                                   uint32_t pd, uint64_t startAddr,
+                                   uint64_t totalLen, uint32_t mttOctwords,
+                                   uint64_t mttIova);
 
     struct State;
     State *s;

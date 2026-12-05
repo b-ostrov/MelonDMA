@@ -158,8 +158,26 @@ MlxQP::Free()
             if (s->used[i]) { qpn = s->table[i].qpNum; break; }
         }
         if (!qpn) break;
-        if (DestroyQP(qpn) != kIOReturnSuccess) {
-            MLX_LOG("QP[%u] destroy unverified; DMA retained", qpn);
+        kern_return_t kr = DestroyQP(qpn);
+        /* This is teardown, not a client request. Posted but unconsumed WQEs
+         * make DestroyQP refuse, and a receive queue nearly always has some.
+         * RESET flushes both queues; the client's own cleanup used to do this
+         * before Stop began detaching clients and leaving their QPs to this
+         * loop. Without it one idle receive QP sent the whole Stop into DMA
+         * quarantine (reason QPS|0x83, 2026-10-16 17:57). */
+        if (kr == kIOReturnBusy && ResetQP(qpn) == kIOReturnSuccess) {
+            /* RESET emptied both queues, but a trusted QP's DestroyQP first
+             * re-reads the client's shadow, and the detached client's last
+             * snapshot still shows its posts: it refused again (QP[131],
+             * 2026-10-16 18:52). The client is gone; stop trusting it. */
+            if (MlxQPContext *ctx = LockQp(qpn)) {
+                ctx->trustedFastPath = false;
+                UnlockQp(ctx);
+            }
+            kr = DestroyQP(qpn);
+        }
+        if (kr != kIOReturnSuccess) {
+            MLX_LOG("QP[%u] destroy unverified (0x%x); DMA retained", qpn, kr);
             unverified = true;
             break;
         }
@@ -647,6 +665,18 @@ MlxQP::ModifyQP(const struct mlx_modify_qp_req *req)
             req->sl > 7) {
             UnlockQp(ctx);
             return kIOReturnBadArgument;
+        }
+        /* A path MTU the port cannot carry is not an error firmware reports:
+         * the QP reaches RTS, every multi-packet frame is dropped before it
+         * leaves, and the first sign is RETRY_EXC about 15 s later. Refuse it
+         * here with a code of its own. 0 means PMTU was never read. */
+        const uint8_t portMtu = s->roce->ActiveRoceMtu();
+        if (portMtu && req->pathMtu > portMtu) {
+            MLX_LOG("QP[%u] INIT2RTR refused: path_mtu %u B exceeds the port's %u B",
+                    req->qpn, req->pathMtu <= 5 ? 128u << req->pathMtu : 0u,
+                    128u << portMtu);
+            UnlockQp(ctx);
+            return kIOReturnMessageTooLarge;
         }
         struct MlxRocePathFields path = {};
         memcpy(path.dmac, req->ahDmac, sizeof(path.dmac));
@@ -1760,6 +1790,96 @@ MlxQP::PostUmrKlm(uint32_t qpn, uint32_t mrHandle, const uint32_t *childHandles,
                                      (uint16_t)ctx->sqHead, mkeyCtx->lkey,
                                      mkeyCtx->accessFlags, mkeyCtx->startAddr,
                                      mkeyCtx->length, klms, childCount, true);
+    if (!ds) { UnlockQp(ctx); return kIOReturnBadArgument; }
+    uint32_t totalBytes = ds * 16;
+    uint32_t wqebbSpan = (totalBytes + 63) / 64;
+    if (wqebbSpan > ctx->sqSize) {
+        UnlockQp(ctx);
+        return kIOReturnNoSpace;
+    }
+
+    uint64_t head = ctx->sqHead;
+    uint32_t startIdx = (uint32_t)head & (ctx->sqSize - 1);
+    uint32_t written = 0;
+    uint32_t slot = startIdx;
+    while (written < totalBytes) {
+        uint32_t chunk = totalBytes - written;
+        if (chunk > 64) chunk = 64;
+        memcpy((void *)(uintptr_t)(ctx->sqCpu + (uint64_t)slot * 64),
+               flat + written, chunk);
+        written += chunk;
+        slot = (slot + 1) & (ctx->sqSize - 1);
+    }
+    struct MlxWqeCtrlSeg *ctrl = (struct MlxWqeCtrlSeg *)(uintptr_t)
+        (ctx->sqCpu + (uint64_t)startIdx * 64);
+    ctx->sqWrid[startIdx] = wrId;
+    ctx->sqOpcode[startIdx] = MLX_UC_WR_UMR_KLM;
+    ctx->sqSpan[startIdx] = (uint8_t)wqebbSpan;
+
+    mlxMemoryBarrier();
+    ctx->sqHead = head + wqebbSpan;
+    ctx->dbRecord[1] = OSSwapHostToBigInt32((uint32_t)ctx->sqHead & 0xffff);
+    mlxMemoryBarrier();
+    uint64_t doorbell = 0;
+    memcpy(&doorbell, (const void *)(uintptr_t)ctrl, sizeof(doorbell));
+    kern_return_t kr = s->core->GetUAR()->RingSendDoorbell(
+        ctx->uarPage, ctx->bfOffset, doorbell);
+    if (kr != kIOReturnSuccess) {
+        ctx->sqHead = head;
+        ctx->dbRecord[1] = OSSwapHostToBigInt32((uint32_t)head & 0xffff);
+    } else {
+        ctx->sqPkts++;
+        ctx->postedUmr++;
+    }
+    UnlockQp(ctx);
+    return kr;
+}
+
+kern_return_t
+MlxQP::PostUmrMtt(uint32_t qpn, uint32_t mkey, uint32_t accessFlags,
+                  uint32_t pd, uint64_t startAddr, uint64_t totalLen,
+                  uint32_t mttOctwords, uint32_t localDmaLkey, uint64_t mttIova,
+                  uint64_t wrId)
+{
+    if (!s || !qpn || !mkey || !localDmaLkey || !mttOctwords ||
+        mttOctwords > 0xffffu || (mttOctwords & 3u))
+        return kIOReturnBadArgument;
+
+    MlxQPContext *ctx = LockQp(qpn);
+    /* Three separate reasons, three separate answers. They used to share
+       kIOReturnNotReady, which is what a caller sees when an internal UMR QP
+       will not take a post — and with a DEXT's log unreadable on the
+       development Mac, one code for three causes is one code too few. */
+    if (!ctx) return kIOReturnNotFound;
+    if (ctx->state != MLX_QP_STATE_RTS) {
+        MLX_LOG("QP[%u] UMR post: state %u, not RTS", qpn, ctx->state);
+        UnlockQp(ctx);
+        return kIOReturnNotReady;
+    }
+    if (!ctx->sqCpu) {
+        MLX_LOG("QP[%u] UMR post: no mapped send queue", qpn);
+        UnlockQp(ctx);
+        return kIOReturnNotOpen;
+    }
+    if (!ctx->dbRecord) {
+        MLX_LOG("QP[%u] UMR post: no doorbell record", qpn);
+        UnlockQp(ctx);
+        return kIOReturnNotWritable;
+    }
+    if (ctx->st == MLX_QP_ST_UC) { UnlockQp(ctx); return kIOReturnUnsupported; }
+    /* Same idle-SQ requirement as PostUmrKlm: the UMR activation runs before
+     * any other traffic on this (internal) QP, so interleaving multi-WQEBB
+     * spans with in-flight single-WQEBB WRs never happens. */
+    if (ctx->sqHead != ctx->sqTail) {
+        UnlockQp(ctx);
+        return kIOReturnBusy;
+    }
+
+    uint8_t flat[16 + 48 + 64 + 16] = {};
+    uint32_t ds = mlxEncodeUmrMttWqe(flat, sizeof(flat), ctx->qpNum,
+                                     (uint16_t)ctx->sqHead, mkey, accessFlags,
+                                     pd, startAddr, totalLen, mttOctwords,
+                                     localDmaLkey, mttIova, true);
     if (!ds) { UnlockQp(ctx); return kIOReturnBadArgument; }
     uint32_t totalBytes = ds * 16;
     uint32_t wqebbSpan = (totalBytes + 63) / 64;

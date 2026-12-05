@@ -709,13 +709,22 @@ static_assert(sizeof(struct MlxWqeMkeyContextSeg) == 64,
 #endif
 
 enum {
-    MLX_UMR_CTRL_FLAG_INLINE = 1 << 7,
+    MLX_UMR_CTRL_FLAG_INLINE   = 1 << 7,
+    /* mkey state-check field (bits 5-6): CHECK_NOT_FREE fails unless the
+     * mkey is still "free" — what an enable transition must assert — and
+     * CHECK_FREE fails unless it is already enabled. Mirrors Linux
+     * include/linux/mlx5/device.h. */
+    MLX_UMR_CTRL_FLAG_CHECK_NOT_FREE = 1 << 5,
+    MLX_UMR_CTRL_FLAG_CHECK_FREE     = 2 << 5,
 };
 
 enum {
     MLX_UMR_MASK_LEN                 = 1ull << 0,
+    MLX_UMR_MASK_PAGE_SIZE           = 1ull << 1,
     MLX_UMR_MASK_START_ADDR          = 1ull << 6,
+    MLX_UMR_MASK_PD                  = 1ull << 7,
     MLX_UMR_MASK_MKEY                = 1ull << 13,
+    MLX_UMR_MASK_ACCESS_LOCAL_READ   = 1ull << 17,
     MLX_UMR_MASK_ACCESS_LOCAL_WRITE  = 1ull << 18,
     MLX_UMR_MASK_ACCESS_REMOTE_READ  = 1ull << 19,
     MLX_UMR_MASK_ACCESS_REMOTE_WRITE = 1ull << 20,
@@ -724,6 +733,7 @@ enum {
 };
 
 enum {
+    MLX_MKEY_CTX_ACCESS_LOCAL_READ   = 1 << 2,
     MLX_MKEY_CTX_ACCESS_LOCAL_WRITE  = 1 << 3,
     MLX_MKEY_CTX_ACCESS_REMOTE_READ  = 1 << 4,
     MLX_MKEY_CTX_ACCESS_REMOTE_WRITE = 1 << 5,
@@ -817,6 +827,102 @@ mlxEncodeUmrKlmWqe(void *buffer, size_t capacity, uint32_t qpn,
         e->lkey = MLX_BE32(klms[i].mkey);
         e->addr = MLX_BE64(klms[i].address);
     }
+    return ds;
+}
+
+/* UMR WQE that writes an MTT from host memory (the "indirect" large-MR
+ * shape) instead of an inline KLM list. The mkey itself was created by
+ * mlxEncodeCreateMkeyFreeMtt (free=1, access_mode=MTT); this WQE clears the
+ * free bit and points firmware at the MTT through a data segment whose lkey
+ * is the device's PA "local DMA" mkey and whose address is the MTT buffer's
+ * IOVA. flags has no INLINE bit, so firmware reads the translation table
+ * from the data segment rather than from the WQE tail. mttOctwords is the
+ * MTT size in 16-byte octwords (mttBytes == mttOctwords * 16); both the
+ * UMR ctrl xlt_octowords and the data segment byte_count derive from it.
+ * It must be a multiple of four: the card copies translations in 64-byte
+ * units (Linux's MLX5_UMR_FLEX_ALIGNMENT, applied by
+ * mlx5r_umr_get_xlt_octo's ALIGN), so a caller rounds the entry count up to
+ * eight and zero-fills the tail. `pd` is the protection domain the mkey
+ * ends up in, which is not the one it was created in — see the mask below.
+ * Returns the WQE size in 16-byte units, or 0 on error. */
+static inline uint32_t
+mlxEncodeUmrMttWqe(void *buffer, size_t capacity, uint32_t qpn,
+                   uint16_t wqeCounter, uint32_t mkey, uint32_t accessFlags,
+                   uint32_t pd, uint64_t startAddress, uint64_t totalLen,
+                   uint32_t mttOctwords, uint32_t localDmaLkey,
+                   uint64_t mttIova, bool signaled)
+{
+    if (!buffer || !qpn || !mkey || !localDmaLkey || !mttOctwords ||
+        mttOctwords > 0xffffu || (mttOctwords & 3u) || pd > 0xffffff)
+        return 0;
+    const uint32_t totalBytes = MLX_UMR_WQE_FIXED_BYTES + sizeof(struct MlxWqeDataSeg);
+    if (totalBytes > capacity) return 0;
+    uint8_t *wqe = (uint8_t *)buffer;
+    memset(wqe, 0, totalBytes);
+    uint32_t ds = totalBytes / 16;
+
+    struct MlxWqeCtrlSeg *ctrl = (struct MlxWqeCtrlSeg *)wqe;
+    ctrl->opmod_idx_opcode = MLX_BE32(((uint32_t)wqeCounter << 8) | MLX_OPCODE_UMR);
+    ctrl->qpn_ds = MLX_BE32((qpn << 8) | ds);
+    ctrl->fm_ce_se = signaled ? MLX_WQE_CTRL_CQ_UPDATE : 0;
+    ctrl->umr_mkey = MLX_BE32(mkey);
+
+    struct MlxWqeUmrCtrlSeg *u = (struct MlxWqeUmrCtrlSeg *)(wqe + 16);
+    /* CHECK_NOT_FREE: an enable transition only succeeds while the mkey is
+     * still in its CREATE_MKEY-fresh "free" state; no INLINE bit because the
+     * MTT comes from the data segment, not the WQE tail. */
+    u->flags = MLX_UMR_CTRL_FLAG_CHECK_NOT_FREE;
+    u->klmOctowords = MLX_BE16((uint16_t)mttOctwords);
+    /* translationOffset stays 0: a fresh free mkey, whole MTT at offset 0. */
+    /* PD travels with the access group, exactly as Linux couples them
+     * (mlx5r_umr_final_update_xlt: an enable always ORs both
+     * get_umr_update_access_mask and get_umr_update_pd_mask). It has to: a
+     * UMR may only touch an mkey that shares the posting QP's protection
+     * domain, so the mkey is created in the driver's own PD — the one the
+     * internal UMR QP sits in — and this WQE is what moves it into the
+     * client's. Without the PD bit the card answered MW_BIND_ERR
+     * (syndrome 0x06, vendor_err_synd 0x78): not a bad translation, a
+     * refusal to modify the key at all.
+     *
+     * PAGE_SIZE stays out: log_page_size was set at CREATE_MKEY time, and
+     * ConnectX-4 Lx firmware rejects a mkey_mask carrying it
+     * (umr_modify_entity_size_disabled) — the mistake that made the first
+     * UMR post fail with a bad-response CQE. */
+    uint64_t mask = MLX_UMR_MASK_FREE | MLX_UMR_MASK_MKEY | MLX_UMR_MASK_LEN |
+                    MLX_UMR_MASK_START_ADDR | MLX_UMR_MASK_PD |
+                    MLX_UMR_MASK_ACCESS_LOCAL_READ;
+    if (accessFlags & MLX_MR_ACCESS_LOCAL_WRITE)
+        mask |= MLX_UMR_MASK_ACCESS_LOCAL_WRITE;
+    if (accessFlags & MLX_MR_ACCESS_REMOTE_READ)
+        mask |= MLX_UMR_MASK_ACCESS_REMOTE_READ;
+    if (accessFlags & MLX_MR_ACCESS_REMOTE_WRITE)
+        mask |= MLX_UMR_MASK_ACCESS_REMOTE_WRITE;
+    if (accessFlags & MLX_MR_ACCESS_REMOTE_ATOMIC)
+        mask |= MLX_UMR_MASK_ACCESS_ATOMIC;
+    u->mkeyMask = MLX_BE64(mask);
+
+    struct MlxWqeMkeyContextSeg *mk =
+        (struct MlxWqeMkeyContextSeg *)(wqe + 16 + 48);
+    mk->free = 0;
+    /* Local read is unconditional, as it is in Linux's
+     * mlx5r_umr_set_access_flags — the mask above claims that bit, so the
+     * value has to be present here too. */
+    mk->accessFlags = (uint8_t)(
+        MLX_MKEY_CTX_ACCESS_LOCAL_READ |
+        (accessFlags & MLX_MR_ACCESS_LOCAL_WRITE  ? MLX_MKEY_CTX_ACCESS_LOCAL_WRITE  : 0) |
+        (accessFlags & MLX_MR_ACCESS_REMOTE_READ  ? MLX_MKEY_CTX_ACCESS_REMOTE_READ  : 0) |
+        (accessFlags & MLX_MR_ACCESS_REMOTE_WRITE ? MLX_MKEY_CTX_ACCESS_REMOTE_WRITE : 0) |
+        (accessFlags & MLX_MR_ACCESS_REMOTE_ATOMIC ? MLX_MKEY_CTX_ACCESS_ATOMIC : 0));
+    mk->qpnMkey = MLX_BE32(0xffffff00u | (mkey & 0xffu));
+    /* length64 (the top bit of this word) stays 0: a finite-length mkey. */
+    mk->flagsPd = MLX_BE32(pd & 0xffffffu);
+    mk->startAddr = MLX_BE64(startAddress);
+    mk->len = MLX_BE64(totalLen);
+
+    struct MlxWqeDataSeg *dseg = (struct MlxWqeDataSeg *)(wqe + MLX_UMR_WQE_FIXED_BYTES);
+    dseg->byte_count = MLX_BE32(mttOctwords * 16);
+    dseg->lkey = MLX_BE32(localDmaLkey);
+    dseg->addr = MLX_BE64(mttIova);
     return ds;
 }
 

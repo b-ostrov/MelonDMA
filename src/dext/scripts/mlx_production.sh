@@ -4,7 +4,7 @@
 # extension database.
 #
 # RELEASE-REQUIRED (2026-09-02): the boot-time startup improvement is not yet
-# wired here — see docs/production-release-notes.md. The package/install must
+# wired here. The package/install must
 # place the flat .dext at /Library/DriverExtensions/com.melondma.rdma.dext.dext/
 # (Info.plist + executable at bundle root, NOT a Contents/ bundle) so the DEXT
 # captures the card automatically at cold boot via kernelmanagerd's guess-scan.
@@ -77,7 +77,11 @@ check_source_entitlements() {
     match=$(/usr/libexec/PlistBuddy \
         -c 'Print :com.apple.developer.driverkit.transport.pci:0:IOPCIMatch' \
         MlxRDMA.dext/Contents/MlxRDMA.entitlements 2>/dev/null || true)
-    [ "$match" = 0x101515b3 ] || die "PCI entitlement must match 15b3:1015"
+    [ "$match" = 0x101515b3 ] || die "PCI entitlement[0] must match 15b3:1015"
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.driverkit.transport.pci:1:IOPCIMatch' MlxRDMA.dext/Contents/MlxRDMA.entitlements 2>/dev/null || true)" = 0x101715b3 ] ||
+        die "PCI entitlement[1] must match 15b3:1017"
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.driverkit.transport.pci:2:IOPCIMatch' MlxRDMA.dext/Contents/MlxRDMA.entitlements 2>/dev/null || true)" = 0x101915b3 ] ||
+        die "PCI entitlement[2] must match 15b3:1019"
     ! /usr/libexec/PlistBuddy \
         -c 'Print :com.apple.developer.driverkit.allow-any-userclient-access' \
         MlxRDMA.dext/Contents/MlxRDMA.entitlements >/dev/null 2>&1 ||
@@ -151,7 +155,11 @@ verify_artifact() {
     signed_has_entitlement "$dext" com.apple.developer.driverkit.transport.pci ||
         die "signed DEXT lost PCI entitlement"
     [ "$(signed_entitlement_value "$dext" 'com.apple.developer.driverkit.transport.pci:0:IOPCIMatch')" = 0x101515b3 ] ||
-        die "signed DEXT PCI match is not 15b3:1015"
+        die "signed DEXT PCI match[0] is not 15b3:1015"
+    [ "$(signed_entitlement_value "$dext" 'com.apple.developer.driverkit.transport.pci:1:IOPCIMatch')" = 0x101715b3 ] ||
+        die "signed DEXT PCI match[1] is not 15b3:1017"
+    [ "$(signed_entitlement_value "$dext" 'com.apple.developer.driverkit.transport.pci:2:IOPCIMatch')" = 0x101915b3 ] ||
+        die "signed DEXT PCI match[2] is not 15b3:1019"
     ! signed_has_entitlement "$dext" com.apple.developer.driverkit.allow-any-userclient-access ||
         die "signed DEXT contains allow-any-userclient-access"
     signed_has_entitlement "$app" com.apple.developer.system-extension.install ||

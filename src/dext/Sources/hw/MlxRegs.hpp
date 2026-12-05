@@ -168,11 +168,15 @@ enum {
     /* ACCESS_REG register ids. PPCNT carries the port counter sets; MPEIN
      * describes the PCIe link the card sits behind, which on this host is a
      * Thunderbolt tunnel rather than a slot. */
+    MLX_REG_ID_PMTU                   = 0x5003,
     MLX_REG_ID_PTYS                   = 0x5004,
     MLX_REG_ID_PAOS                   = 0x5006,
     MLX_REG_ID_PFCC                   = 0x5007,
     MLX_REG_ID_PPCNT                  = 0x5008,
     MLX_REG_ID_MPEIN                  = 0x9050,
+    /* Management temperature: MTCAP lists the sensors, MTMP reads one. */
+    MLX_REG_ID_MTCAP                  = 0x9009,
+    MLX_REG_ID_MTMP                   = 0x900A,
     MLX_CMD_OP_CREATE_MKEY            = 0x200,
     MLX_CMD_OP_QUERY_MKEY             = 0x201,
     MLX_CMD_OP_DESTROY_MKEY           = 0x202,

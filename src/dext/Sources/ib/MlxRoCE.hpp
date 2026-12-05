@@ -98,8 +98,19 @@ public:
     /* Process deferred runtime PAGE_REQUEST (after EQ Poll).
      * Returns the handler error (first one), if any. */
     kern_return_t   DrainPendingPageRequests();
+    /* How many PAGE_REQUEST events have been decoded, ever. Zero while a
+     * command stalls says firmware never asked, which is a different fault
+     * from one we failed to answer. */
+    uint32_t        PageRequestsSeen() const;
     /* Page health: true if there was a runtime pages error (block datapath). */
     bool            PageHealthFailed() const;
+    /* Port up/down history decoded from PORT_STATE_CHANGE events. */
+    kern_return_t   QueryLinkState(struct mlx_link_state_resp *resp) const;
+    /* Largest RoCE path MTU the port's PMTU carries, as an IB MTU enum
+     * (1=256 .. 5=4096); 0 when PMTU has not been read. */
+    uint8_t         ActiveRoceMtu() const;
+    /* ASIC temperature (MTMP) and TEMP_WARN history. */
+    kern_return_t   QueryTemperature(struct mlx_temperature_resp *resp);
 
     /* MlxEventNotifier: dispatch EQ events to the right verbs object. */
     virtual void    HandleEvent(uint32_t type, void *eqe);
@@ -119,6 +130,11 @@ private:
     State *s;
     bool            StageCaps();
     bool            StageGID();
+    kern_return_t   ReadPortMtu(uint16_t *maxMtu, uint16_t *adminMtu, uint16_t *operMtu);
+    kern_return_t   SetPortAdminStatus(bool up);
+    void            RefreshPortMtu(uint16_t maxMtu, uint16_t operMtu);
+    void            ConfigurePortMtu();
+    void            ConfigureTemperature();
 };
 
 #endif /* MLX_ROCE_HPP */

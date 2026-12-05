@@ -52,11 +52,11 @@ VERBS_HDR  := usermode/libibverbs_compat/include/infiniband/verbs.h
 UTILS := build/mlx_probe build/mlx_irq_probe build/mlx_perf_test \
          build/mlx_datapath_bench build/mlx_rtt_bench build/mlx_blocking_rtt \
          build/mlx_qp_scale build/mlx_port_counters build/mlx_gate_report \
-         build/mlx_mrrs build/mlx_lat
+         build/mlx_mrrs build/mlx_lat build/mlx_limits
 
 .PHONY: all check-dext check-plist check-iig dext sign app shim verbs-compat \
         clean probe utils datapath-bench rtt-bench blocking-rtt qp-scale \
-        port-counters gate-report irq-probe perf-test mrrs lat \
+        port-counters gate-report irq-probe perf-test mrrs lat limits \
         production-preflight production-package
 
 all: check-dext shim verbs-compat utils
@@ -85,6 +85,8 @@ check-plist:
 	@test "$$(plutil -extract IOKitPersonalities.MlxPCIDriver.MlxRDMAUserClient.IOUserClass raw MlxRDMA.dext/Contents/Info.plist)" = "MlxUserClient"
 	@test "$$(plutil -extract IOKitPersonalities.MlxPCIDriver.MlxRDMAUserClient.IOServiceDEXTEntitlements.0 raw MlxRDMA.dext/Contents/Info.plist)" = "com.apple.developer.driverkit.userclient-access"
 	@test "$$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.driverkit.transport.pci:0:IOPCIMatch' MlxRDMA.dext/Contents/MlxRDMA.entitlements)" = "0x101515b3"
+	@test "$$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.driverkit.transport.pci:1:IOPCIMatch' MlxRDMA.dext/Contents/MlxRDMA.entitlements)" = "0x101715b3"
+	@test "$$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.driverkit.transport.pci:2:IOPCIMatch' MlxRDMA.dext/Contents/MlxRDMA.entitlements)" = "0x101915b3"
 	@if /usr/libexec/PlistBuddy -c 'Print :com.apple.developer.driverkit.allow-any-userclient-access' \
 	    MlxRDMA.dext/Contents/MlxRDMA.entitlements >/dev/null 2>&1; then \
 	    echo "production DEXT must not allow arbitrary user clients" >&2; exit 1; \
@@ -370,6 +372,19 @@ build/mlx_lat: tools/mlx_lat.c build/libibverbs.dylib tools/reinit.entitlements 
 
 lat: build/mlx_lat
 	@echo "=== built two-machine latency tool: $< ==="
+
+# Effective per-client limits, health syndrome and ASIC temperature.
+build/mlx_limits: tools/mlx_limits.c build/librdma_shim.dylib tools/reinit.entitlements Sources/hw/MlxHealthSyndrome.hpp | build
+	clang -std=c11 -Wall -Wextra -Werror -g -O2 \
+	    -isysroot $$(xcrun --sdk macosx --show-sdk-path) -arch arm64 \
+	    -I usermode/librdma_shim -I Sources/hw -L build -lrdma_shim \
+	    -rpath $(CURDIR)/build -framework IOKit -framework CoreFoundation \
+	    tools/mlx_limits.c -o $@
+	codesign --force --options runtime --timestamp=none --sign "$(SIGN_ID)" \
+	    --entitlements tools/reinit.entitlements $@
+
+limits: build/mlx_limits
+	@echo "=== built limits and temperature tool: $< ==="
 
 clean:
 	rm -rf build

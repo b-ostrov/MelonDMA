@@ -184,11 +184,11 @@ activate() {
     fail "activation not completed: $out"
 }
 
-kill_pat() {  # $1=pattern; kill if alive. 0 = killed, 1 = already dead
-    local pid
-    pid=$(pgrep -f "$1" | head -1)
-    [ -z "$pid" ] && { log "  ($1 not running — skip)"; return 1; }
-    sudo kill -9 "$pid" 2>/dev/null && log "  kill -9 $pid ($1)"
+kill_pat() {  # $1=pattern; kill all matching processes if alive. 0 = killed, 1 = already dead
+    local pids
+    pids=$(pgrep -f "$1" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+    [ -z "$pids" ] && { log "  ($1 not running — skip)"; return 1; }
+    sudo kill -9 $pids 2>/dev/null && log "  kill -9 $pids ($1)"
     return 0
 }
 
@@ -219,7 +219,7 @@ diagnose() {
     echo "  IODEXTMatchCount:  $(ext_match)"
     echo "  our dext pid:      $(our_pid)"
     echo "  Apple pid:         $(apple_pid)"
-    systemextensionsctl list 2>/dev/null | grep -i mlx | head -2
+    systemextensionsctl list 2>/dev/null | grep -iE 'melondma|mlx' | head -3
 }
 
 # ---------- main state-machine: card takeover ----------
@@ -406,7 +406,7 @@ do_status() {
     echo "  IORematchCount:   $(rematch_count)"
     echo "  IODEXTMatchCount: $(ext_match)"
     echo "=== dext ==="
-    systemextensionsctl list 2>/dev/null | grep -i mlx | head -3
+    systemextensionsctl list 2>/dev/null | grep -iE 'melondma|mlx' | head -3
     echo "=== processes ==="
     pgrep -fl "$OUR_PAT|$APPLE_PAT" | head -4
 }
@@ -420,7 +420,7 @@ do_log() {
 # doctor — diagnosis + what to do next (does not change the system)
 do_doctor() {
     local list mc rc stuck
-    list=$(systemextensionsctl list 2>/dev/null | grep -i mlx)
+    list=$(systemextensionsctl list 2>/dev/null | grep -iE 'melondma|mlx')
     mc=$(ext_match)
     rc=$(rematch_count)
     echo "=== Card owner ==="

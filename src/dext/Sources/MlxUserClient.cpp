@@ -74,6 +74,7 @@ struct MlxTokenSlot { uint32_t raw; uint32_t generation; uint8_t used; };
 struct MlxUserClient_IVars {
     MlxRoCE        *fRoce;
     MlxPCIDriver   *fCore;
+    bool            fDetached;   /* the driver tore down under this client */
     OSArray        *fOwnedPd;
     OSArray        *fOwnedQp;
     OSArray        *fOwnedSrq;
@@ -282,6 +283,24 @@ static uint32_t TokenCreate(MlxUserClient_IVars *v, uint32_t type, uint32_t raw)
     return 0;
 }
 
+/* Is there a slot left to track one more object of this type?
+ *
+ * Asked before an object is created, because the alternative is worse: a
+ * resource that firmware has already created but this client cannot name has
+ * to be destroyed again, and a destroy that fails puts the whole device into
+ * DMA quarantine. Refusing early turns "the card stopped serving anyone" into
+ * an ordinary out-of-resources answer, which a caller can act on. */
+static bool TokenSlotAvailable(MlxUserClient_IVars *v, uint32_t type)
+{
+    if (!v || !v->fOwnedLock || type >= MLX_T_COUNT) return false;
+    bool available = false;
+    IOLockLock(v->fOwnedLock);
+    for (uint32_t i = 0; i < MLX_T_SLOTS && !available; i++)
+        if (!v->fToken[type][i].used) available = true;
+    IOLockUnlock(v->fOwnedLock);
+    return available;
+}
+
 /* Resolve/forRaw take fOwnedLock so a concurrent TokenDrop / slot reuse cannot
  * flip a live token into a different raw ID mid-read. */
 static uint32_t TokenResolve(MlxUserClient_IVars *v, uint32_t token, uint32_t type)
@@ -359,6 +378,13 @@ static bool AsyncEventBelongsToClient(void *context,
  * Reserving BEFORE the firmware command is the guarantee that a refused
  * request never leaves a partially-created resource. Counters are protected
  * by the same fOwnedLock that serializes ownership-table mutation. */
+/* An entitled client may pin more; see MLX_UC_PINNED_BYTES_PER_CLIENT. */
+static uint64_t ClientPinLimit(MlxUserClient_IVars *v)
+{
+    return v && v->fEntitledQuotas ? MLX_UC_PINNED_BYTES_PER_CLIENT_ENTITLED
+                                   : MLX_UC_PINNED_BYTES_PER_CLIENT;
+}
+
 class MlxClientPinReservation {
     MlxUserClient_IVars *v;
     uint64_t bytes;
@@ -367,7 +393,7 @@ public:
     MlxClientPinReservation(MlxUserClient_IVars *client, uint64_t size)
         : v(client), bytes(size), reserved(false) {
         IOLockLock(v->fOwnedLock);
-        reserved = mlxBytesCanReserve(v->fPinnedBytes, bytes, MLX_UC_PINNED_BYTES_PER_CLIENT);
+        reserved = mlxBytesCanReserve(v->fPinnedBytes, bytes, ClientPinLimit(v));
         if (reserved) v->fPinnedBytes += bytes;
         IOLockUnlock(v->fOwnedLock);
     }
@@ -569,6 +595,14 @@ MlxUserClient::Start_Impl(IOService * provider)
         (void)Stop(provider, SUPERDISPATCH);
         return kIOReturnNoMemory;
     }
+    /* The driver must be able to detach this client before it frees what
+     * fRoce and the doorbell bundle point at; a client it cannot track is
+     * refused rather than left to dangle. */
+    if (!core->RegisterClient(this)) {
+        Cleanup();
+        (void)Stop(provider, SUPERDISPATCH);
+        return kIOReturnNoResources;
+    }
     return kIOReturnSuccess;
 }
 
@@ -583,6 +617,11 @@ void
 MlxUserClient::Cleanup()
 {
     if (!ivars) return;
+    /* Leave the driver's registry before taking our own method lock: the
+     * driver holds its registry lock while it takes ours to detach us, so the
+     * opposite order here could deadlock. After this the driver no longer
+     * knows about us; if it detached us first, fCore is already NULL. */
+    if (ivars->fCore) ivars->fCore->UnregisterClient(this);
     /* Serialize teardown against in-flight ExternalMethod/CopyClientMemory so
      * a concurrent resolve/post cannot observe half-freed ownership tables. */
     IOLock *methodLock = ivars->fMethodLock;
@@ -632,6 +671,43 @@ MlxUserClient::Cleanup()
     ivars->fRoce = NULL;
     ivars->fCore = NULL;
     if (methodLock) IOLockFree(methodLock);
+}
+
+/* The driver is about to free fRoce, the UAR pool and the command queue.
+ * Firmware objects this client owns die with fRoce->Free(), which issues the
+ * destroy commands itself, so only bookkeeping is dropped here; issuing them
+ * again later from Cleanup is what crashed on a freed fRoce. The doorbell
+ * bundle is not freed here: QP teardown inside fRoce->Free() still reads the
+ * DB records and shadow it holds (crash 2026-10-16 18:06 in
+ * RefreshFastPathStateLocked), so ownership passes to the driver. */
+void
+MlxUserClient::DetachFromCore(void **bundleOut)
+{
+    if (bundleOut) *bundleOut = NULL;
+    if (!ivars) return;
+    IOLock *methodLock = ivars->fMethodLock;
+    if (methodLock) IOLockLock(methodLock);
+    if (ivars->fOwnedLock) {
+        IOLockLock(ivars->fOwnedLock);
+        ivars->fDataTeardown = true;
+        while (ivars->fDataInflight > 0) {
+            IOLockUnlock(ivars->fOwnedLock);
+            IOSleep(1);
+            IOLockLock(ivars->fOwnedLock);
+        }
+        IOLockUnlock(ivars->fOwnedLock);
+    }
+    OSArray *tables[] = { ivars->fOwnedPd, ivars->fOwnedQp, ivars->fOwnedSrq,
+                          ivars->fOwnedCq, ivars->fOwnedMr, ivars->fOwnedMw,
+                          ivars->fOwnedAh, ivars->fOwnedGid };
+    for (OSArray *table : tables)
+        if (table) table->flushCollection();
+    if (bundleOut) *bundleOut = ivars->fFastBundle;
+    ivars->fFastBundle = NULL;
+    ivars->fDetached = true;
+    ivars->fRoce = NULL;
+    ivars->fCore = NULL;
+    if (methodLock) IOLockUnlock(methodLock);
 }
 
 /* ---- per-client resource ownership ---- */
@@ -837,6 +913,10 @@ static const MlxMethodSpec sMlxMethods[] = {
                   sizeof(struct mlx_q_counters_resp)),
     MLX_UC_METHOD(kMlxUCMethodQueryHcaClock, 0,
                   sizeof(struct mlx_hca_clock_resp)),
+    MLX_UC_METHOD(kMlxUCMethodQueryLinkState, 0,
+                  sizeof(struct mlx_link_state_resp)),
+    MLX_UC_METHOD(kMlxUCMethodQueryTemperature, 0,
+                  sizeof(struct mlx_temperature_resp)),
     MLX_UC_METHOD(kMlxUCMethodQueryCqCompletions, sizeof(uint32_t),
                   sizeof(uint64_t)),
     MLX_UC_METHOD(kMlxUCMethodGetAsyncEvent, 0,
@@ -918,6 +998,8 @@ MlxUserClient::ExternalMethod(uint64_t selector,
     if (dataPath && !dataGuard.ok())
         return kIOReturnNotReady;
     MlxMethodLockGuard methodGuard(dataPath ? NULL : ivars->fMethodLock);
+    if (ivars->fDetached)
+        return kIOReturnNotAttached;
 
     const MlxMethodSpec *spec = NULL;
     for (uint32_t i = 0; i < sizeof(sMlxMethods) / sizeof(sMlxMethods[0]); i++) {
@@ -1353,6 +1435,8 @@ MlxUserClient::ExternalMethod(uint64_t selector,
         ivars->fCore->GetRuntimeStatus(r);
         IOLockLock(ivars->fOwnedLock); r->clientPinnedBytes = ivars->fPinnedBytes;
         IOLockUnlock(ivars->fOwnedLock);
+        /* The core reports the ordinary policy; this client may have more. */
+        r->clientPinnedLimit = ClientPinLimit(ivars);
         return kIOReturnSuccess;
     }
     case kMlxUCMethodQueryPerf: {
@@ -1680,6 +1764,11 @@ MlxUserClient::ExternalMethod(uint64_t selector,
             QuotaRelease(ivars, &ivars->fQuotaMr);
             return kIOReturnNoResources;
         }
+        if (!TokenSlotAvailable(ivars, MLX_T_MR)) {
+            QuotaReleaseMkey(ivars);
+            QuotaRelease(ivars, &ivars->fQuotaMr);
+            return kIOReturnNoResources;
+        }
         IOAddressSegment ranges[32] = {};
         ranges[0].address = req->startAddr;
         ranges[0].length = req->length;
@@ -1736,6 +1825,11 @@ MlxUserClient::ExternalMethod(uint64_t selector,
         if (!QuotaReserve(ivars, &ivars->fQuotaMr, ClientMrLimit(ivars)))
             return kIOReturnNoResources;
         if (!QuotaReserveMkey(ivars)) {
+            QuotaRelease(ivars, &ivars->fQuotaMr);
+            return kIOReturnNoResources;
+        }
+        if (!TokenSlotAvailable(ivars, MLX_T_MR)) {
+            QuotaReleaseMkey(ivars);
             QuotaRelease(ivars, &ivars->fQuotaMr);
             return kIOReturnNoResources;
         }
@@ -1945,6 +2039,12 @@ MlxUserClient::ExternalMethod(uint64_t selector,
         if (!out) return kIOReturnBadArgument;
         if (!ivars->fCore) return kIOReturnNotAttached;
         return ivars->fCore->ReadHcaClock((struct mlx_hca_clock_resp *)out);
+    case kMlxUCMethodQueryLinkState:
+        if (!out) return kIOReturnBadArgument;
+        return ivars->fRoce->QueryLinkState((struct mlx_link_state_resp *)out);
+    case kMlxUCMethodQueryTemperature:
+        if (!out) return kIOReturnBadArgument;
+        return ivars->fRoce->QueryTemperature((struct mlx_temperature_resp *)out);
     case kMlxUCMethodCCStats:
         return ivars->fRoce->GetCC() ?
                ivars->fRoce->GetCC()->QueryStats(

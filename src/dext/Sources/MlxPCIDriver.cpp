@@ -1,7 +1,7 @@
 /*
  * MlxPCIDriver.cpp — DriverKit DEXT entry point (core layer).
  *
- * Original DriverKit PCI binding. The DEXT uses
+ * PCIDriverKit PCI driver implementation for MelonDMA. The DEXT uses
  * PCIDriverKit.framework's IOPCIDevice: Open()/GetBARInfo()/
  * _CopyDeviceMemoryWithIndex for the BAR aperture, MemoryRead/Write32 for MMIO
  * (both LOCALONLY, MemoryRead32 returns void), and ConfigureInterrupts for
@@ -161,7 +161,16 @@ MlxRetainQuarantinedDummy(IOMemoryDescriptor *mem, IODMACommand *dma, IOPCIDevic
 }
 
 /* ---- instance state (private; typed via MlxPCIDriver_DECLARE_IVARS) ---- */
+class MlxUserClient;
+#define MLX_MAX_USER_CLIENTS 64u
+
 struct MlxPCIDriver_IVars {
+    IOLock              *fClientLock;
+    MlxUserClient       *fClients[MLX_MAX_USER_CLIENTS];
+    uint32_t             fClientCount;
+    /* Doorbell bundles of detached clients, freed after fRoCE->Free(). */
+    MlxClientDoorbellBundle *fDetachedBundles[MLX_MAX_USER_CLIENTS];
+    uint32_t             fDetachedBundleCount;
     IOPCIDevice         *fPci;
     /* Max Read Request Size override (bytes, 0 = leave macOS's value) and the
      * Device Control word found before the driver first touched it. */
@@ -279,6 +288,10 @@ struct MlxPCIDriver_IVars {
     bool                 fRuntimePagesStarted;
     bool                 fStopping;
     bool                 fDmaQuarantined;
+    uint32_t             fQuarantineReason;
+    uint32_t             fLastCmdTimeoutOpcode;
+    uint32_t             fLastMrFailure;
+    uint64_t             fQuarantineAtNs;
     bool                 fRuntimePagesOk;    /* runtime PAGE_REQUEST without errors */
     bool                 fPhase2ObjectsOk;   /* CQ/QP/RST->INIT + cleanup verified */
     bool                 fWasInReset;        /* card was in reset after IOPCIFamily FLR */
@@ -315,12 +328,29 @@ struct MlxPCIDriver_IVars {
     bool                 fQCounterValid;
 };
 
+/* Runs after fRoCE->Free(), while the UAR pool still exists. */
+static void
+MlxFreeDetachedBundles(MlxPCIDriver_IVars *iv, MlxUAR *uar)
+{
+    if (!iv) return;
+    for (uint32_t i = 0; i < iv->fDetachedBundleCount; i++) {
+        MlxClientDoorbellBundle *bundle = iv->fDetachedBundles[i];
+        iv->fDetachedBundles[i] = NULL;
+        if (!bundle) continue;
+        if (uar) uar->FreeClientBundle(bundle);
+        IODelete(bundle, MlxClientDoorbellBundle, 1);
+    }
+    iv->fDetachedBundleCount = 0;
+}
+
+
 /* Inject our IVars type into the generated class before including its header.
  * The generated header uses the bare macro with no trailing ';', so the macro
  * must supply a complete member declaration. */
 #define MlxPCIDriver_DECLARE_IVARS  struct MlxPCIDriver_IVars * ivars;
 
 #include "MlxPCIDriver.h"
+#include "MlxUserClient.h"
 #include "MlxUserClient.h"
 
 /* ---- RDMA datapath loopback test (no user client needed) ----
@@ -1330,7 +1360,10 @@ FindPcieCap(IOPCIDevice *pci)
  * Capabilities (cap + 0x04) bits 2:0 give the largest payload supported. Only
  * the MRRS field is ever written; payload size must match the whole path and
  * belongs to the host. A function reset brings the register back to what
- * IOPCIFamily saved, so the override is re-applied afterwards. */
+ * IOPCIFamily saved, so the override is re-applied afterwards. Start installs
+ * kMlxDefaultMrrsBytes as the override; mlx_mrrs can change or drop it. */
+static constexpr uint32_t kMlxDefaultMrrsBytes = 4096;
+
 static void
 ApplyMrrs(IOPCIDevice *pci, uint8_t cap, uint32_t bytes)
 {
@@ -1804,14 +1837,23 @@ void
 MlxPCIDriver::StopInterrupts()
 {
     if (!ivars) return;
+    /* WakeupWithOptions must run on the queue that owns the sleepers, like
+     * every other wakeup here. Called directly from Stop it trips DriverKit's
+     * assert and aborts the process before TEARDOWN_HCA and the page reclaim
+     * below it ever run (crash reports 2026-10-14 18:29 and 2026-10-16 11:44).
+     * Sleepers re-check fStopping, which Stop set before calling this. */
     if (ivars->fCompletionWaitQueue)
-        ivars->fCompletionWaitQueue->WakeupWithOptions(
-            &ivars->fCompletionGeneration, kIODispatchQueueWakeupAll);
+        ivars->fCompletionWaitQueue->DispatchSync(^{
+            ivars->fCompletionWaitQueue->WakeupWithOptions(
+                &ivars->fCompletionGeneration, kIODispatchQueueWakeupAll);
+        });
     /* A thread asleep on a command must not be left there when the interrupt
      * path goes away; it re-checks the descriptor and falls back to polling. */
     if (ivars->fCmdWaitQueue)
-        ivars->fCmdWaitQueue->WakeupWithOptions(&ivars->fCmdGeneration,
-                                                kIODispatchQueueWakeupAll);
+        ivars->fCmdWaitQueue->DispatchSync(^{
+            ivars->fCmdWaitQueue->WakeupWithOptions(&ivars->fCmdGeneration,
+                                                    kIODispatchQueueWakeupAll);
+        });
     if (ivars->fAsyncInterrupt)
         (void)ivars->fAsyncInterrupt->SetEnableWithCompletion(false, nullptr);
     if (ivars->fCompletionInterrupt &&
@@ -2366,6 +2408,9 @@ MlxPCIDriver::init()
     ivars = IONewZero(MlxPCIDriver_IVars, 1);
     if (!ivars)
         return false;
+    ivars->fClientLock = IOLockAlloc();
+    if (!ivars->fClientLock)
+        return false;
     ivars->fBar0Index           = 0;   /* BAR0 = memory index 0 on this card */
     /* Index 0 is a real interrupt index, so "not found" needs its own value.
      * Until StartInterrupts runs, the map reports the historical binding. */
@@ -2402,6 +2447,10 @@ MlxPCIDriver::free()
 {
     MLX_LOG("free");
     Cleanup();
+    if (ivars && ivars->fClientLock) {
+        IOLockFree(ivars->fClientLock);
+        ivars->fClientLock = NULL;
+    }
     if (ivars)
         IODelete(ivars, MlxPCIDriver_IVars, 1);
     super::free();
@@ -2578,6 +2627,28 @@ MlxPCIDriver::Start_Impl(IOService * provider)
             Cleanup();
             ivars->fPci->Close(this, 0);
             return failStart(kIOReturnNoDevice);
+        }
+    }
+
+    /* MRRS 4096 by default. Behind the USB4 enclosure (ASM2464) out-of-Mac
+     * goodput climbs monotonically with it: 26.34 -> 26.97 Gbit/s at 4 QPs and
+     * 24.49 -> 25.10 at 1 QP from macOS's 512, with 4 KiB latency unchanged
+     * (2026-10-16). Device Control is read first, after the reset above has put
+     * back what IOPCIFamily programmed, so `mlx_mrrs restore` still returns to
+     * the macOS value. As an override it is re-applied after every FLR. */
+    {
+        uint8_t cap = FindPcieCap(ivars->fPci);
+        if (cap) {
+            if (!ivars->fDevCtlSaved) {
+                ivars->fPci->ConfigurationRead16((uint64_t)cap + 0x08, &ivars->fDevCtlAtStart);
+                ivars->fDevCtlSaved = true;
+            }
+            ApplyMrrs(ivars->fPci, cap, kMlxDefaultMrrsBytes);
+            ivars->fMrrsOverride = kMlxDefaultMrrsBytes;
+            MLX_LOG("Start: MRRS %u (macOS programmed %u)", kMlxDefaultMrrsBytes,
+                    128u << ((ivars->fDevCtlAtStart >> 12) & 7));
+        } else {
+            MLX_LOG("Start: PCIe capability not found, MRRS left as programmed");
         }
     }
 
@@ -2803,6 +2874,10 @@ MlxPCIDriver::Stop_Impl(IOService * provider)
     ivars->fStopping = true;
     StopEqPoller();
     StopInterrupts();
+    /* Clients point into fRoCE and the UAR pool freed below, and their own
+     * Stop can run after this one on another queue (crash 2026-10-16 17:57:
+     * MlxRoCE::DestroyQP from MlxUserClient::Stop on a freed fRoCE). */
+    DetachClients();
 
     /* [FIX v0.36] Before graceful teardown, check whether the PCI BAR is alive
      * (MSE set). IOPCIFamily may clear MSE/BME BEFORE Stop, and then
@@ -2825,6 +2900,7 @@ MlxPCIDriver::Stop_Impl(IOService * provider)
         if (ivars->fRoCE) {
             ivars->fRoCE->Free(); delete ivars->fRoCE; ivars->fRoCE = NULL;
         }
+        MlxFreeDetachedBundles(ivars, ivars->fUAR);
             DestroyPhase2FirmwareResources();
         if (DmaQuarantined()) {
             /* An object may still DMA through every resource below it.  Keep
@@ -2863,6 +2939,33 @@ MlxPCIDriver::Stop_Impl(IOService * provider)
         }
         ivars->fHcaInitialized = false;
         ivars->fHcaEnabled = false;
+    }
+
+    /* Teardown left firmware owning DMA we could not verify. Hand the card
+     * over reset, not live: the next owner otherwise inherits an initialized
+     * HCA whose pages this process releases as it exits. On 2026-10-16 18:39
+     * AppleEthernetMLX5's first CREATE_EQ after such a Stop never completed
+     * and the kernel panicked under it. A verified FLR is the one boundary
+     * that ends firmware DMA ownership, so do it while the mappings exist. */
+    if (barAlive && DmaQuarantined()) {
+        MLX_LOG("Stop: unverified DMA state — FLR before releasing the card");
+        if (PerformFlr()) {
+            MlxReleaseQuarantinedPagesAfterReset(ivars->fPci);
+            /* The reset destroyed every firmware object. Cleanup below must
+             * only release memory: a DESTROY_EQ sent to the reset card failed
+             * and re-entered quarantine (2026-10-16 18:52). Same marking as
+             * StableInitCycle uses after TEARDOWN_HCA. */
+            if (ivars->fEQ) ivars->fEQ->MarkDestroyedByTeardown();
+            if (ivars->fCompletionEQ) ivars->fCompletionEQ->MarkDestroyedByTeardown();
+            if (ivars->fUAR) ivars->fUAR->MarkFirmwareResourcesDestroyedByTeardown();
+            ivars->fPd = 0;
+            ivars->fXrcd = 0;
+            ivars->fHcaInitialized = false;
+            ivars->fHcaEnabled = false;
+            MLX_LOG("Stop: FLR verified, card handed over clean");
+        } else {
+            MLX_LOG("Stop: FLR failed — the next owner must reset the card");
+        }
     }
 
     Cleanup();
@@ -2937,6 +3040,57 @@ MlxHealth *           MlxPCIDriver::GetHealth()        { return ivars->fHealth; 
 MlxDMA *              MlxPCIDriver::GetDMA()           { return ivars->fDMA; }
 MlxFwPages *          MlxPCIDriver::GetPages()         { return ivars->fFwPages; }
 MlxRoCE *             MlxPCIDriver::GetRoCE()          { return ivars->fRoCE; }
+
+bool
+MlxPCIDriver::RegisterClient(MlxUserClient *client)
+{
+    if (!ivars || !ivars->fClientLock || !client) return false;
+    IOLockLock(ivars->fClientLock);
+    bool ok = !ivars->fStopping && ivars->fClientCount < MLX_MAX_USER_CLIENTS;
+    if (ok) ivars->fClients[ivars->fClientCount++] = client;
+    IOLockUnlock(ivars->fClientLock);
+    return ok;
+}
+
+void
+MlxPCIDriver::UnregisterClient(MlxUserClient *client)
+{
+    if (!ivars || !ivars->fClientLock || !client) return;
+    IOLockLock(ivars->fClientLock);
+    for (uint32_t i = 0; i < ivars->fClientCount; i++) {
+        if (ivars->fClients[i] != client) continue;
+        ivars->fClients[i] = ivars->fClients[--ivars->fClientCount];
+        ivars->fClients[ivars->fClientCount] = NULL;
+        break;
+    }
+    IOLockUnlock(ivars->fClientLock);
+}
+
+/* Lock order is fClientLock, then a client's method lock. A client takes
+ * fClientLock only from Start and from the top of Cleanup, before its own
+ * method lock, so holding fClientLock here keeps every listed client alive
+ * until its detach returns. Callers must not hold any client's method lock:
+ * this is the driver's Stop and Cleanup, never a client method. */
+void
+MlxPCIDriver::DetachClients()
+{
+    if (!ivars || !ivars->fClientLock) return;
+    IOLockLock(ivars->fClientLock);
+    const uint32_t count = ivars->fClientCount;
+    for (uint32_t i = 0; i < count; i++) {
+        MlxUserClient *client = ivars->fClients[i];
+        ivars->fClients[i] = NULL;
+        if (!client) continue;
+        void *bundle = NULL;
+        client->DetachFromCore(&bundle);
+        if (bundle && ivars->fDetachedBundleCount < MLX_MAX_USER_CLIENTS)
+            ivars->fDetachedBundles[ivars->fDetachedBundleCount++] =
+                (MlxClientDoorbellBundle *)bundle;
+    }
+    ivars->fClientCount = 0;
+    IOLockUnlock(ivars->fClientLock);
+    if (count) MLX_LOG("detached %u user client(s) before verbs teardown", count);
+}
 IOMemoryDescriptor *  MlxPCIDriver::GetBar0Memory()    { return ivars->fBar0Mem; }
 uint8_t               MlxPCIDriver::GetBar0Index()     { return ivars->fBar0Index; }
 uint32_t              MlxPCIDriver::GetIssi() const    { return ivars->fIssi; }
@@ -2989,6 +3143,12 @@ void MlxPCIDriver::GetRuntimeStatus(struct mlx_runtime_resp *r)
     r->clientPinnedLimit = MLX_UC_PINNED_BYTES_PER_CLIENT;
     r->devicePinnedLimit = MLX_UC_PINNED_BYTES_PER_DEVICE;
     r->quarantineBytes = __atomic_load_n(&ivars->fQuarantineBytes, __ATOMIC_RELAXED);
+    r->quarantineReason = __atomic_load_n(&ivars->fQuarantineReason, __ATOMIC_ACQUIRE);
+    r->lastCmdTimeoutOpcode = __atomic_load_n(&ivars->fLastCmdTimeoutOpcode, __ATOMIC_ACQUIRE);
+    r->lastMrFailure = __atomic_load_n(&ivars->fLastMrFailure, __ATOMIC_ACQUIRE);
+    r->pageRequestsSeen = ivars->fRoCE ? ivars->fRoCE->PageRequestsSeen() : 0;
+    r->pagesGranted = ivars->fFwPages ? ivars->fFwPages->GetPagesGranted() : 0;
+    r->quarantineAtNs = __atomic_load_n(&ivars->fQuarantineAtNs, __ATOMIC_ACQUIRE);
     r->quarantineObjects = __atomic_load_n(&ivars->fQuarantineObjects, __ATOMIC_RELAXED);
     r->irqCompletionEqes = __atomic_load_n(&ivars->fIrqCompletionEqes, __ATOMIC_RELAXED);
     r->timerCompletionEqes = __atomic_load_n(&ivars->fTimerCompletionEqes, __ATOMIC_RELAXED);
@@ -3046,12 +3206,50 @@ MlxPCIDriver::RetainDmaUntilReset(void *memPtr, void *dmaPtr, uint32_t reason)
     MlxRetainQuarantinedDummy(mem, dma, ivars->fPci);
 }
 
+/* See the declaration: firmware can ask for ICM pages while a command it is
+ * already working on is still outstanding, and that command cannot finish
+ * until the pages arrive. Called from the command wait loop, so it must not
+ * take anything that loop holds: the drain is nested-safe and MANAGE_PAGES
+ * runs on its own command slot. */
+void
+MlxPCIDriver::NoteMrFailure(uint32_t packed)
+{
+    if (ivars) __atomic_store_n(&ivars->fLastMrFailure, packed, __ATOMIC_RELEASE);
+}
+
+void
+MlxPCIDriver::NoteCommandTimeout(uint32_t opcode)
+{
+    if (ivars) __atomic_store_n(&ivars->fLastCmdTimeoutOpcode, opcode, __ATOMIC_RELEASE);
+}
+
+kern_return_t
+MlxPCIDriver::ServicePageRequests()
+{
+    if (!ivars || ivars->fDmaQuarantined) return kIOReturnNotReady;
+    /* Read the async EQ first. The request only reaches the drain queue when
+     * someone polls the queue it arrives on, and the poller that normally
+     * does is not running while this thread waits for its command — which is
+     * exactly the window firmware asks in. Poll takes the EQ's own lock and
+     * is already called from the timer and the reset path, so a second caller
+     * is nothing new. */
+    if (ivars->fEQ) {
+        uint32_t completions = 0;
+        (void)ivars->fEQ->Poll(&completions);
+    }
+    if (!ivars->fRoCE) return kIOReturnNotReady;
+    return ivars->fRoCE->DrainPendingPageRequests();
+}
+
 void
 MlxPCIDriver::EnterDmaQuarantine(uint32_t reason)
 {
     if (!ivars) return;
     bool first = !__atomic_exchange_n(&ivars->fDmaQuarantined, true, __ATOMIC_ACQ_REL);
     if (first) {
+        __atomic_store_n(&ivars->fQuarantineReason, reason, __ATOMIC_RELEASE);
+        __atomic_store_n(&ivars->fQuarantineAtNs,
+                         clock_gettime_nsec_np(CLOCK_UPTIME_RAW), __ATOMIC_RELEASE);
         bool fenced = DisableBusMasterAndVerify();
         __atomic_store_n(&ivars->fBmeFenced, fenced, __ATOMIC_RELEASE);
         MLX_LOG("DMA quarantine reason=0x%x BME_fenced=%u — mappings retained until reset",
@@ -3570,7 +3768,9 @@ MlxPCIDriver::Cleanup()
      * (REMEDIATION_PLAN §3). */
     StopEqPoller();
     StopInterrupts();
+    DetachClients();
     if (ivars->fRoCE)    { ivars->fRoCE->Free(); delete ivars->fRoCE; ivars->fRoCE = NULL; }
+    MlxFreeDetachedBundles(ivars, ivars->fUAR);
 
     DestroyPhase2FirmwareResources();
 
@@ -3637,7 +3837,7 @@ MlxPCIDriver::FwInit()
      * previous dext life (after kill without DISABLE_HCA) — not fatal, continue. */
     EnableHca();
 
-    /* ISSI negotiation BEFORE boot pages (like the Linux mlx5 driver: set_issi goes
+    /* ISSI negotiation BEFORE boot pages (Linux mlx5: set_issi goes
      * BEFORE giving boot pages). On failure SetIssi falls back to ISSI=0 and
      * continues — non-blocking. */
     SetIssi();
@@ -3658,17 +3858,17 @@ MlxPCIDriver::FwInit()
     /* Hand out boot pages. Candidate #1 (notes/35): a single 128 KiB DMA buffer
      * like the Apple driver. ProvidePages (separate 4 KiB buffers) — the old
      * path; both are logged for comparison. */
-    MLX_LOG("FwInit: GIVE %u boot pages (ProvidePagesContig — single 128 KiB buffer)", bootPages);
-    if (ivars->fFwPages->ProvidePagesContig(bootPages, 1 /*boot*/) != kIOReturnSuccess) {
+    MLX_LOG("FwInit: GIVE %u boot pages func=%u (ProvidePagesContig)", bootPages, bootFuncId);
+    if (ivars->fFwPages->ProvidePagesContig(bootPages, 1 /*boot*/, bootFuncId) != kIOReturnSuccess) {
         MLX_LOG("FwInit: ProvidePagesContig failed — trying separate buffers");
-        if (ivars->fFwPages->ProvidePages(bootPages, 1 /*boot*/) != kIOReturnSuccess) {
+        if (ivars->fFwPages->ProvidePages(bootPages, 1 /*boot*/, bootFuncId) != kIOReturnSuccess) {
             MLX_LOG("boot pages not handed out — stopping");
             return false;
         }
     }
     MLX_LOG("boot pages: %u handed to firmware", bootPages);
 
-    /* SET_HCA_CAP — enable RoCE (setHcaCaps after boot pages). */
+    /* SET_HCA_CAP — enable RoCE (Linux mlx5: set HCA caps after boot pages). */
     if (!SetHcaCaps()) {
         MLX_LOG("FwInit: SET_HCA_CAP failed");
         return false;
@@ -3688,11 +3888,11 @@ MlxPCIDriver::FwInit()
     }
     MLX_LOG("FwInit: QUERY_PAGES(INIT) → num_pages=%u function_id=%u", initPages, initFuncId);
     if (initPages > 0) {
-        if (ivars->fFwPages->ProvidePagesContig(initPages, 2 /*init*/) != kIOReturnSuccess) {
+        if (ivars->fFwPages->ProvidePagesContig(initPages, 2 /*init*/, initFuncId) != kIOReturnSuccess) {
             MLX_LOG("FwInit: GIVE init pages failed");
             return false;
         }
-        MLX_LOG("FwInit: init pages %u handed out", initPages);
+        MLX_LOG("FwInit: init pages %u handed out (func=%u)", initPages, initFuncId);
     }
 
     /* INIT_HCA — full HCA initialization. */
@@ -3765,7 +3965,7 @@ MlxPCIDriver::SetIssi()
     }
     if (current != 0) { ivars->fIssi = current; return true; }   /* already set */
 
-    /* ISSI=1 = bit 1 in supported_issi_dw0 (like the Linux mlx5 driver: supIssi & (1<<1)). */
+    /* ISSI=1 = bit 1 in supported_issi_dw0 (supIssi & (1<<1)). */
     if (!(supported & (1u << 1))) {
         MLX_LOG("ISSI 1 not supported (sup=0x%x) — ISSI=0", supported);
         ivars->fIssi = 0;
@@ -3791,7 +3991,7 @@ MlxPCIDriver::SetIssi()
 bool
 MlxPCIDriver::SetHcaCaps()
 {
-    /* SET_HCA_CAP (0x109): pin the general caps. Sequence (Linux mlx5):
+    /* SET_HCA_CAP (0x109): pin the general caps (Linux mlx5 sequence):
      * QUERY general MAX+CURRENT → copy current into in+16 → set the bits
      * (cmdif_checksum=0, uar4k from maxCap, log_uar_page_sz @0x490).
      * RoCE is NOT enabled here: that is done by MODIFY_NIC_VPORT_CONTEXT
@@ -3920,8 +4120,8 @@ bool
 MlxPCIDriver::QueryHcaCaps()
 {
     /* QUERY_HCA_CAP: GENERAL current → parse → fill MlxHcaCaps.
-     * RoCE caps are read only if general.roce is set (flow/ethernet omitted
-     * for the MVP RoCEv2). */
+     * RoCE caps are read only if general.roce is set (Linux mlx5 sequence;
+     * flow/ethernet omitted for RoCEv2). */
     uint8_t *general = static_cast<uint8_t *>(IOMallocZero(MLX_P1_HCA_CAP_BYTES));
     uint8_t *roce = static_cast<uint8_t *>(IOMallocZero(MLX_P1_HCA_CAP_BYTES));
     uint8_t *atomic = static_cast<uint8_t *>(IOMallocZero(MLX_P1_HCA_CAP_BYTES));
@@ -3970,6 +4170,7 @@ MlxPCIDriver::QueryHcaCaps()
         caps.cacheLine128 = parsed.cacheLine128;
         caps.logUarPageSize = parsed.logUarPageSize;
         caps.deviceFrequencyKhz = parsed.deviceFrequencyKhz;
+        caps.tempWarnEvent = parsed.tempWarnEvent;
         /* Until now this field was never assigned, and every consumer read it
          * as `uar4k ? 4096 : (1 << logUarPageSize)` — which would have been a
          * one-byte stride the moment uar_4k went clear. One value in bytes,

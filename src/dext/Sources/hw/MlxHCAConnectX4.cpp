@@ -1,10 +1,10 @@
 /*
- * MlxHCAConnectX4.cpp — ConnectX-4 / 4Lx hardware implementation (our target)
+ * MlxHCAConnectX4.cpp — ConnectX-4 / ConnectX-4 Lx / ConnectX-5 HCA backend
  *
- * The actual card on this project is a ConnectX-4 Lx (MCX4131A-BCAT,
- * DID 0x1015, subsystem 15b3:0005, board rev AF — notes/09 §2.1.1). Like
- * ConnectX-5, the driver shares one code base; model differences appear only
- * in PCI IDs, firmware capabilities, and ISSI negotiation.
+ * Mellanox ConnectX-4, ConnectX-4 Lx, and ConnectX-5 share the same mlx5
+ * command interface (CMD_IF_REV=5), init segment, UAR/BF layout, and verbs
+ * object encodings; runtime differences are driven by QUERY_HCA_CAP /
+ * SET_HCA_CAP and ISSI negotiation rather than hardcoded per-generation tables.
  *
  * DriverKit port: MMIO reads/writes go through MlxPCIDriver's BAR0
  * (IOPCIDevice::MemoryRead32/Write32) via the MlxDriverKitCompat helpers, not
@@ -19,7 +19,10 @@ class MlxPCIDriver;
 
 class MlxHCAConnectX4 : public MlxHCA {
 public:
-    MlxHCAConnectX4() : fCore(NULL), fCaps{}, fVendor{} {}
+    explicit MlxHCAConnectX4(uint16_t deviceId = 0x1015) : fCore(NULL), fCaps{}, fVendor{} {
+        fVendor.vendorId = 0x15b3;
+        fVendor.deviceId = deviceId;
+    }
     virtual ~MlxHCAConnectX4() {}
 
     virtual void AttachCore(MlxPCIDriver *core) { fCore = core; }
@@ -76,27 +79,43 @@ kern_return_t
 MlxHCAConnectX4::LoadCaps()
 {
     /* QUERY_HCA_CAP (general, RoCE, Ethernet, NIC flow-table) — filled in once
-     * MlxCmd is alive. Skeleton returns success with zeroed caps for now. */
+     * MlxCmd is alive. Skeleton preserves the matched PCI device ID. */
     fVendor.vendorId = 0x15b3;
-    fVendor.deviceId = 0x1015;   /* ConnectX-4 Lx */
+    if (!fVendor.deviceId)
+        fVendor.deviceId = 0x1015;
     fCaps.portType = MLX_PORT_TYPE_ETH;
     fCaps.numPorts = 1;
     return kIOReturnSuccess;
 }
 
-/* ---- Factory dispatch (ConnectX-4 family) ---- */
+/* ---- Factory dispatch (ConnectX-4 / ConnectX-5 families) ---- */
 
 MlxHCA *
 MlxHCALoader::CreateCx4(uint16_t deviceId)
 {
-    /* ConnectX-4 PF 0x1013, VF 0x1014; ConnectX-4LX PF 0x1015, VF 0x1016.
-     * Our hardware is 0x1015 — the case below. */
+    /* ConnectX-4 PF 0x1013, VF 0x1014; ConnectX-4 Lx PF 0x1015, VF 0x1016. */
     switch (deviceId) {
     case 0x1013:
     case 0x1014:
-    case 0x1015:    /* ConnectX-4LX PF — our card */
+    case 0x1015:    /* ConnectX-4 Lx PF */
     case 0x1016:
-        return new MlxHCAConnectX4;
+        return new MlxHCAConnectX4(deviceId);
+    default:
+        return NULL;
+    }
+}
+
+MlxHCA *
+MlxHCALoader::CreateCx5(uint16_t deviceId)
+{
+    /* ConnectX-5 PF 0x1017, VF 0x1018; ConnectX-5 Ex PF 0x1019, VF 0x101a.
+     * Shares the mlx5 capability-driven backend with ConnectX-4/4 Lx. */
+    switch (deviceId) {
+    case 0x1017:    /* ConnectX-5 PF (MT27800) */
+    case 0x1018:    /* ConnectX-5 VF */
+    case 0x1019:    /* ConnectX-5 Ex PF (MT28800) */
+    case 0x101a:    /* ConnectX-5 Ex VF */
+        return new MlxHCAConnectX4(deviceId);
     default:
         return NULL;
     }
@@ -116,7 +135,6 @@ MlxHCALoader::Create(uint16_t deviceId)
     return NULL;
 }
 
-/* Stubs for other generations — return NULL until implemented. */
-MlxHCA *MlxHCALoader::CreateCx5(uint16_t) { return NULL; }
+/* Stubs for newer generations — return NULL until validated. */
 MlxHCA *MlxHCALoader::CreateCx6(uint16_t) { return NULL; }
 MlxHCA *MlxHCALoader::CreateCx7(uint16_t) { return NULL; }

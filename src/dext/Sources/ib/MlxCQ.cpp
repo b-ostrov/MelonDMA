@@ -174,7 +174,7 @@ MlxCQ::CmdCreateCQ(MlxCQContext *cq, uint32_t eqNumber)
         s->core->GetUAR()->ClientUarIndex(cq->clientBundle, 0) :
         (s->core->GetUAR() ? s->core->GetUAR()->GetBootUarIndex() : 0);
     mlxSetBits(cqc, 0x68, 24, uarPage);
-    /* c_eqn — 8 bits @0xb8 (mlx5_ifc.h), NOT 0xa0/32bit. The real EQ number. */
+    /* c_eqn — 8 bits @0xb8 (mlx5_ifc), NOT 0xa0/32bit. The real EQ number. */
     mlxSetBits(cqc, 0xb8, 8, eqNumber);
     mlxSetBits(cqc, 0xc3, 5, 0);    /* 4 KiB pages */
     uint64_t dbDma = 0;

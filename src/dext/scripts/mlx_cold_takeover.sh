@@ -119,19 +119,19 @@ resume() {
 
     for _ in $(seq 1 4); do
         [ "$(owner)" = ours ] && { finalize; return; }
-        pid=$(pgrep -f "$APPLE" | head -1 || true)
-        if [ -z "$pid" ]; then
+        pids=$(pgrep -f "$APPLE" | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)
+        if [ -z "$pids" ]; then
             for _ in $(seq 1 30); do
                 [ "$(owner)" = ours ] && { finalize; return; }
                 pgrep -f "$APPLE" >/dev/null 2>&1 && break
                 sleep 1
             done
             [ "$(owner)" = ours ] && { finalize; return; }
-            pid=$(pgrep -f "$APPLE" | head -1 || true)
-            [ -n "$pid" ] || fail "Apple did not relaunch and MlxPCIDriver did not claim the orphaned card"
+            pids=$(pgrep -f "$APPLE" | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)
+            [ -n "$pids" ] || fail "Apple did not relaunch and MlxPCIDriver did not claim the orphaned card"
         fi
-        echo "kill Apple PID $pid"
-        sudo kill -9 "$pid"
+        echo "kill Apple PID(s) $pids"
+        sudo kill -9 $pids
         sleep 8
     done
     [ "$(owner)" = ours ] || fail "takeover did not complete"

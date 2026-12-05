@@ -54,6 +54,7 @@ struct MlxP1GeneralCaps {
     /* Ticks per second of the card's internal timer, the clock behind every
      * CQE timestamp. Without it a timestamp is a number with no unit. */
     uint32_t deviceFrequencyKhz;  /* @0x4e0 */
+    bool tempWarnEvent;           /* @0x1d0: firmware can raise TEMP_WARN */
     bool cacheLine128;
     bool bf;
     uint8_t logMaxSrqSz;
@@ -180,6 +181,7 @@ static inline bool mlxP1ParseGeneralCaps(const uint8_t *cap, size_t length,
     out->uar4k = mlxGetBits(cap, 0x240, 1) != 0;
     out->logUarPageSize = static_cast<uint16_t>(mlxGetBits(cap, 0x490, 16));
     out->deviceFrequencyKhz = static_cast<uint32_t>(mlxGetBits(cap, 0x4e0, 32));
+    out->tempWarnEvent = mlxGetBits(cap, 0x1d0, 1) != 0;
     out->cacheLine128 = mlxGetBits(cap, 0x164, 1) != 0;
     out->bf = mlxGetBits(cap, 0x260, 1) != 0;
     out->logMaxSrqSz = static_cast<uint8_t>(mlxGetBits(cap, 0x80, 8));

@@ -1,5 +1,6 @@
 #include <infiniband/verbs.h>
 #include "librdma_shim.h"
+#include "rail_config.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -46,6 +47,11 @@ struct ibv_context {
     uint64_t live_objects; /* PD/CQ/channels retain the context */
     pthread_mutex_t mr_cache_lock;
     struct melondma_mr_cache *mr_cache;
+    /* Bumped whenever an indirect MR that still needs activation enters the
+     * cache. A QP that has walked the cache at this generation has nothing to
+     * activate, so the post path compares two integers instead of taking
+     * mr_cache_lock and walking the list on every post. */
+    uint64_t mr_indirect_gen;
     /* Cache budget. Entries with no leases are kept for reuse and released
      * only when a new registration needs the room, so a client that reuses a
      * bounded working set never pays twice and one that walks through distinct
@@ -58,6 +64,7 @@ struct ibv_context {
     uint32_t mr_cache_entries;
     uint32_t mr_cache_max_entries;
     uint64_t mr_cache_max_bytes;
+#define MELONDMA_MR_CACHE_BYTES_MAX (384ull * 1024 * 1024)
     uint64_t mr_cache_evictions;
 };
 
@@ -88,6 +95,7 @@ struct melondma_wr_builder {
 struct melondma_qp_priv {
     rdma_qp *qp;
     int sq_sig_all;
+    uint64_t mr_activated_gen;   /* context->mr_indirect_gen this QP last caught up to */
     struct melondma_wr_builder wrb;
 };
 
@@ -196,21 +204,33 @@ static struct melondma_mr_priv **mr_cache_evict_locked(
 static int activate_cached_mrs(struct ibv_qp *qp)
 {
     struct ibv_context *context = qp->context;
+    struct melondma_qp_priv *qpriv = qp->priv;
+    /* Fast path, taken by nearly every post: nothing new since this QP last
+     * caught up. */
+    const uint64_t gen = __atomic_load_n(&context->mr_indirect_gen, __ATOMIC_ACQUIRE);
+    if (qpriv && __atomic_load_n(&qpriv->mr_activated_gen, __ATOMIC_RELAXED) == gen)
+        return 0;
     pthread_mutex_lock(&context->mr_cache_lock);
     if (qp->state != IBV_QPS_RTS) {
         pthread_mutex_unlock(&context->mr_cache_lock);
         return 0;
     }
+restart:
     for (struct melondma_mr_cache *entry = context->mr_cache; entry; entry = entry->next) {
         struct melondma_mr_priv *priv = entry->priv;
         if (!priv || priv->pd != qp->pd || !priv->nchildren || priv->active) continue;
         pthread_mutex_unlock(&context->mr_cache_lock);
-        int rc = rdma_activate_indirect_mr(((struct melondma_qp_priv *)qp->priv)->qp,
+        int rc = rdma_activate_indirect_mr(qpriv->qp,
             (rdma_cq *)qp->send_cq->priv, priv->mr, priv->children, priv->nchildren);
         if (rc) return rc;
         pthread_mutex_lock(&context->mr_cache_lock);
         priv->active = 1;
+        /* The lock was dropped: entry may have been evicted and freed in the
+         * meantime, so its next pointer is not ours to follow. Start over;
+         * active entries are skipped, so this ends. */
+        goto restart;
     }
+    if (qpriv) __atomic_store_n(&qpriv->mr_activated_gen, gen, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&context->mr_cache_lock);
     return 0;
 }
@@ -415,6 +435,7 @@ static void *comp_channel_worker(void *opaque)
 
 #define MELONDMA_MAX_DEVICES 16
 static struct ibv_device g_devices[MELONDMA_MAX_DEVICES];
+static int g_device_count;
 
 static const char *env_first(const char *primary, const char *legacy)
 {
@@ -477,14 +498,40 @@ static int configure_roce(struct ibv_context *context,
 
 static void configure_roce_from_env(struct ibv_context *context)
 {
+    uint8_t card_mac[6] = {0};
+    struct rdma_device_attr attr = {0};
+    const int card_known = rdma_query_device(context->dev, &attr) == 0 && attr.node_guid;
+    if (card_known) rail_mac_from_guid(attr.node_guid, card_mac);
+
+    struct ibv_mlx5_roce_config config = { .hop_limit = 1 };
+    const char *rails = getenv("MELONDMA_RAILS");
+    if (rails && rails[0]) {
+        /* One entry per card; a card without an entry is left unconfigured
+         * rather than given another card's addresses. */
+        char rail_ip[64], rail_peer[32];
+        if (!card_known ||
+            rail_lookup(rails, card_mac, rail_ip, sizeof(rail_ip),
+                        rail_peer, sizeof(rail_peer)) ||
+            parse_gid(rail_ip, &config.local_gid, &config.l3_type) ||
+            parse_mac(rail_peer, config.peer_mac))
+            return;
+        memcpy(config.local_mac, card_mac, sizeof(config.local_mac));
+        (void)configure_roce(context, &config);
+        return;
+    }
+
     const char *local_ip = env_first("MELONDMA_LOCAL_IP", "MAC_ROCE_IP");
     const char *local_mac_text = env_first("MELONDMA_LOCAL_MAC", "MAC_ROCE_MAC");
     const char *peer_mac_text = env_first("MELONDMA_REMOTE_MAC", "SPARK_ROCE_MAC");
-    struct ibv_mlx5_roce_config config = { .hop_limit = 1 };
     if (!local_ip || !local_mac_text || !peer_mac_text ||
         parse_gid(local_ip, &config.local_gid, &config.l3_type) ||
         parse_mac(local_mac_text, config.local_mac) ||
         parse_mac(peer_mac_text, config.peer_mac))
+        return;
+    /* The single legacy triple describes one card. With several attached it
+     * goes only to the card whose MAC it names; the others need MELONDMA_RAILS. */
+    if (g_device_count > 1 && card_known &&
+        memcmp(config.local_mac, card_mac, sizeof(card_mac)) != 0)
         return;
     (void)configure_roce(context, &config);
 }
@@ -521,6 +568,7 @@ struct ibv_device **ibv_get_device_list(int *num_devices)
                  count == 1 ? "mlx5_0" : "mlx5_%d", i);
     }
     rdma_free_names(names, name_count);
+    g_device_count = count;
     if (num_devices) *num_devices = count;
     return list;
 }
@@ -548,7 +596,10 @@ struct ibv_context *ibv_open_device(struct ibv_device *device)
     /* Cache ceilings from the driver's own limits, at three quarters so the
      * client keeps room for the registration it is about to make. Zero on
      * either side means "unknown", and the cache then only bounds itself by
-     * the other one. */
+     * the other one. The byte ceiling is capped separately: a client trusted
+     * with a large pinned budget wants it for the arena it is registering, not
+     * for regions it has already deregistered, and cached regions stay wired
+     * until they are evicted. MELONDMA_MR_CACHE_MB overrides it. */
     {
         struct rdma_limits limits = {0};
         if (rdma_query_limits(rdma, &limits) == 0 && limits.max_mr)
@@ -557,6 +608,15 @@ struct ibv_context *ibv_open_device(struct ibv_device *device)
         if (rdma_query_runtime(rdma, &runtime) == 0 && runtime.client_pinned_limit)
             context->mr_cache_max_bytes = runtime.client_pinned_limit -
                                           runtime.client_pinned_limit / 4;
+        uint64_t cap = MELONDMA_MR_CACHE_BYTES_MAX;
+        const char *want = getenv("MELONDMA_MR_CACHE_MB");
+        if (want) {
+            char *end = NULL;
+            unsigned long long mb = strtoull(want, &end, 10);
+            if (end && end != want && !*end) cap = mb * 1024ull * 1024ull;
+        }
+        if (cap && (!context->mr_cache_max_bytes || context->mr_cache_max_bytes > cap))
+            context->mr_cache_max_bytes = cap;
     }
 
     /* Legacy environment configuration is deliberately optional. New clients
@@ -802,7 +862,7 @@ int ibv_mlx5_query_runtime(struct ibv_context *context, void *out, size_t size)
     struct rdma_runtime_status r = {};
     int rc = rdma_query_runtime(context->dev, &r);
     if (rc) return -rc;
-    _Static_assert(sizeof(r) == sizeof(struct ibv_mlx5_runtime), "runtime v1 layout");
+    _Static_assert(sizeof(r) == sizeof(struct ibv_mlx5_runtime), "runtime v4 layout");
     memcpy(out, &r, size < sizeof(r) ? size : sizeof(r));
     return 0;
 }
@@ -1016,7 +1076,12 @@ int ibv_query_port(struct ibv_context *context, uint8_t port_num,
                     source.max_mtu <= IBV_MTU_4096 ?
                         (enum ibv_mtu)source.max_mtu :
                         mtu_from_bytes(source.max_mtu);
-    attr->active_mtu = attr->max_mtu;
+    /* active_mtu is what the port's Ethernet MTU carries, read from PMTU by
+     * the driver. Reporting max_mtu here told every consumer 4096 on a port
+     * whose frames stopped at 1522 bytes. 0 is an older DEXT: keep max. */
+    attr->active_mtu = source.active_mtu >= IBV_MTU_256 &&
+                       source.active_mtu <= IBV_MTU_4096 ?
+                           (enum ibv_mtu)source.active_mtu : attr->max_mtu;
     attr->gid_tbl_len = source.gid_tbl_len;
     attr->max_msg_sz = UINT32_MAX;
     attr->active_speed = source.active_speed_mbps;
@@ -1385,6 +1450,21 @@ int ibv_destroy_cq(struct ibv_cq *cq)
     return rc ? EIO : 0;
 }
 
+/* MELONDMA_HW_CQ_EVENT, read once: ibv_req_notify_cq runs before every
+ * event wait, and getenv takes libc's process-wide environment lock. Two
+ * threads racing the first read compute the same value. */
+static int melondma_hw_cq_event_forced(void)
+{
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *env = getenv("MELONDMA_HW_CQ_EVENT");
+        v = env && strcmp(env, "0") != 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
 int ibv_req_notify_cq(struct ibv_cq *cq, int solicited_only)
 {
     if (!cq || !cq->channel) return EINVAL;
@@ -1395,7 +1475,6 @@ int ibv_req_notify_cq(struct ibv_cq *cq, int solicited_only)
     /* Interrupt-capable DEXTs arm the hardware CQ. Older builds retain the
      * mapped-ring worker fallback, optionally forced for bring-up. */
     struct melondma_comp_channel *state = cq->channel->priv;
-    const char *hardware_arm = getenv("MELONDMA_HW_CQ_EVENT");
     int rc;
     /* Arm BEFORE sampling the ring. The hardware raises a completion event
      * only for a CQE that arrives after the arm doorbell, so a CQE that lands
@@ -1403,7 +1482,7 @@ int ibv_req_notify_cq(struct ibv_cq *cq, int solicited_only)
      * Sampling first left that CQE with neither an event nor a count above
      * event_count, and the worker only noticed it when its blocking wait
      * timed out. */
-    if (state->event_dev || (hardware_arm && strcmp(hardware_arm, "0") != 0)) {
+    if (state->event_dev || melondma_hw_cq_event_forced()) {
         rc = rdma_arm_cq((rdma_cq *)cq->priv, solicited_only);
         if (rc != 0 && rc != -ENOENT) return EIO;
     }
@@ -1484,8 +1563,14 @@ struct ibv_qp *ibv_create_qp(struct ibv_pd *pd,
         /* With a shared receive queue this QP allocates no receive ring. */
         .srqn = init->srq ? rdma_srq_number((rdma_srq *)init->srq->priv) : 0,
     };
+    errno = 0;
     rdma_qp *rdma = rdma_create_qp((rdma_pd *)pd->priv, &native);
-    if (!rdma) { errno = EIO; return NULL; }
+    if (!rdma) {
+        /* ENOSPC is the shim refusing a QP that would overcommit its CQ
+         * (MELONDMA_CQ_CREDITS=strict); every other failure stays EIO. */
+        if (errno != ENOSPC) errno = EIO;
+        return NULL;
+    }
     /* Allocate the extended handle and hand back its qp_base. That member is
      * first, so every free(qp) and cast in this file stays correct, and
      * ibv_qp_to_qp_ex becomes a container cast rather than a refusal. */
@@ -1566,7 +1651,9 @@ int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *attr, int attr_mask)
                 qp->state, attr->qp_state, modify_rc, native.ah_sgid_index,
                 native.ah_dmac[0], native.ah_dmac[1], native.ah_dmac[2],
                 native.ah_dmac[3], native.ah_dmac[4], native.ah_dmac[5]);
-        return EIO;
+        /* A path MTU the port cannot carry is a bad attribute, which is how
+         * rdma-core answers an invalid ibv_modify_qp. */
+        return modify_rc == -EMSGSIZE ? EINVAL : EIO;
     }
     qp->state = attr->qp_state;
     return 0;
@@ -1675,7 +1762,18 @@ struct ibv_mr *ibv_reg_mr(struct ibv_pd *pd, void *addr, size_t length,
          * chunked + indirect composition. */
         native = rdma_reg_mr((rdma_pd *)pd->priv, addr, length,
                              (uint32_t)access, &info);
-        if (!native && errno != E2BIG) return NULL;
+        /* E2BIG: the page list does not fit one firmware command. ENOMEM: the
+         * driver could not hold this many segments at once. Both mean "too
+         * large in one piece", and both are answered by the same chunked
+         * composition below; a genuine shortage fails again on the children. */
+        if (!native && errno != E2BIG && errno != ENOMEM) return NULL;
+        /* The chunked + indirect composition needs a UMR on a live QP before
+         * the composed key can be used, and a half-built composition is what
+         * turned a refused registration into a device-wide quarantine during
+         * bring-up. Until that path is proven on hardware it is opt-in: by
+         * default a registration too large for one key is refused, and the
+         * caller registers in pieces itself. */
+        if (!native && !getenv("MELONDMA_INDIRECT_MR")) return NULL;
         if (!native) {
             children = calloc(RDMA_MAX_INDIRECT_MR_CHILDREN, sizeof(*children));
             if (!children) { errno = ENOMEM; return NULL; }
@@ -1791,6 +1889,8 @@ struct ibv_mr *ibv_reg_mr(struct ibv_pd *pd, void *addr, size_t length,
     priv->cache->next = pd->context->mr_cache;
     pd->context->mr_cache = priv->cache;
     pd->context->mr_cache_entries++;
+    if (!priv->active)
+        __atomic_fetch_add(&pd->context->mr_indirect_gen, 1, __ATOMIC_RELEASE);
     pd->context->mr_cache_bytes += (uint64_t)length;
     pthread_mutex_unlock(&pd->context->mr_cache_lock);
     /* Deregistration is a firmware command; do it outside the lock so it does
@@ -1902,6 +2002,19 @@ static int native_send_opcode(enum ibv_wr_opcode opcode, uint32_t *native)
     }
 }
 
+/* Shim post results to verbs errno. ENODEV is kept distinct: it means the
+ * driver behind this context is gone and the client must reopen the device. */
+static int post_errno(int rc)
+{
+    switch (rc) {
+    case -EAGAIN: return EAGAIN;
+    case -EINVAL: return EINVAL;
+    case -ENODEV: return ENODEV;
+    case -EMSGSIZE: return EMSGSIZE;   /* control-class QP refused bulk */
+    default:      return EIO;
+    }
+}
+
 int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr,
                   struct ibv_send_wr **bad_wr)
 {
@@ -1919,10 +2032,11 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr,
             return EOPNOTSUPP;
         }
         if (wr->opcode == IBV_WR_LOCAL_INV) {
-            if (rdma_post_local_inv(priv->qp, wr->wr_id,
-                                    wr->wr.local_inv.invalidate_rkey) != 0) {
+            int rc = rdma_post_local_inv(priv->qp, wr->wr_id,
+                                         wr->wr.local_inv.invalidate_rkey);
+            if (rc != 0) {
                 if (bad_wr) *bad_wr = wr;
-                return EIO;
+                return post_errno(rc);
             }
             wr = wr->next;
             continue;
@@ -1952,7 +2066,7 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr,
                     ((wr->send_flags & IBV_SEND_SOLICITED) ? RDMA_SEND_SOLICITED : 0),
             };
             int rc = rdma_post_send_sge(priv->qp, &native);
-            if (rc) { if (bad_wr) *bad_wr = wr; return rc == -EAGAIN ? EAGAIN : EIO; }
+            if (rc) { if (bad_wr) *bad_wr = wr; return post_errno(rc); }
             wr = wr->next;
             continue;
         }
@@ -2030,7 +2144,7 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr,
             int rc = rdma_post_send_batch(priv->qp, batch, count);
             if (rc) {
                 if (bad_wr) *bad_wr = wr;
-                return rc == -EAGAIN ? EAGAIN : (rc == -EINVAL ? EINVAL : EIO);
+                return post_errno(rc);
             }
             wr = cursor;
             continue;
@@ -2065,7 +2179,7 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr,
                 inline_write ? wr->wr.rdma.remote_addr : 0,
                 inline_write ? wr->wr.rdma.rkey : 0,
                 wr->imm_data, sflags);
-            if (rc) { if (bad_wr) *bad_wr = wr; return rc == -EAGAIN ? EAGAIN : EIO; }
+            if (rc) { if (bad_wr) *bad_wr = wr; return post_errno(rc); }
             wr = wr->next;
             continue;
         }
@@ -2094,7 +2208,7 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr,
                 wr->wr.atomic.remote_addr, wr->wr.atomic.rkey,
                 compare, swap_add, wr->sg_list[0].addr,
                 wr->sg_list[0].lkey, sflags);
-            if (rc) { if (bad_wr) *bad_wr = wr; return rc == -EAGAIN ? EAGAIN : EIO; }
+            if (rc) { if (bad_wr) *bad_wr = wr; return post_errno(rc); }
             wr = wr->next;
             continue;
         }
@@ -2125,10 +2239,14 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr,
                     ((wr->send_flags & IBV_SEND_FENCE) ? RDMA_SEND_FENCE : 0) |
                     ((wr->send_flags & IBV_SEND_SOLICITED) ? RDMA_SEND_SOLICITED : 0),
             };
-            if (native_send_opcode(wr->opcode, &native.opcode) ||
-                rdma_post_send_sge(priv->qp, &native) != 0) {
+            if (native_send_opcode(wr->opcode, &native.opcode)) {
                 if (bad_wr) *bad_wr = wr;
                 return EIO;
+            }
+            int rc = rdma_post_send_sge(priv->qp, &native);
+            if (rc != 0) {
+                if (bad_wr) *bad_wr = wr;
+                return post_errno(rc);
             }
             wr = wr->next;
             continue;
@@ -2171,9 +2289,10 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr,
             count++;
             cursor = cursor->next;
         }
-        if (rdma_post_send_batch(priv->qp, batch, count) != 0) {
+        int batch_rc = rdma_post_send_batch(priv->qp, batch, count);
+        if (batch_rc != 0) {
             if (bad_wr) *bad_wr = wr;
-            return EIO;
+            return post_errno(batch_rc);
         }
         wr = cursor;
     }
@@ -2219,7 +2338,7 @@ int ibv_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr,
             int rc = rdma_post_recv_batch(priv->qp, batch, count);
             if (rc) {
                 if (bad_wr) *bad_wr = wr;
-                return rc == -EAGAIN ? EAGAIN : (rc == -EINVAL ? EINVAL : EIO);
+                return post_errno(rc);
             }
             wr = cursor;
             continue;
@@ -2239,9 +2358,10 @@ int ibv_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr,
                 .wr_id = wr->wr_id, .num_sge = (uint32_t)wr->num_sge,
                 .sg_list = sges,
             };
-            if (rdma_post_recv_sge(priv->qp, &native) != 0) {
+            int rc = rdma_post_recv_sge(priv->qp, &native);
+            if (rc != 0) {
                 if (bad_wr) *bad_wr = wr;
-                return EIO;
+                return post_errno(rc);
             }
             wr = wr->next;
             continue;
@@ -2396,6 +2516,66 @@ int ibv_mlx5_set_single_threaded(struct ibv_cq *cq, int enable)
     cq->single_threaded = enable != 0;
     cq->poll_owner_valid = 0;
     pthread_mutex_unlock(&cq->poll_lock);
+    return 0;
+}
+
+static rdma_qp *verbs_shim_qp(struct ibv_qp *qp)
+{
+    return qp && qp->priv ? ((struct melondma_qp_priv *)qp->priv)->qp : NULL;
+}
+
+int ibv_mlx5_qp_trace(struct ibv_qp *qp, int enable)
+{
+    rdma_qp *rqp = verbs_shim_qp(qp);
+    if (!rqp) return EINVAL;
+    return -rdma_qp_trace_enable(rqp, enable);
+}
+
+int ibv_mlx5_qp_trace_summary(struct ibv_qp *qp, uint32_t cls, uint32_t metric,
+                              struct ibv_mlx5_trace_summary *out)
+{
+    rdma_qp *rqp = verbs_shim_qp(qp);
+    if (!rqp || !out) return EINVAL;
+    struct rdma_trace_summary s;
+    int rc = rdma_qp_trace_summary(rqp, cls, metric, &s);
+    if (rc) return -rc;
+    *out = (struct ibv_mlx5_trace_summary){
+        .count = s.count, .min_ns = s.min_ns, .p50_ns = s.p50_ns,
+        .p90_ns = s.p90_ns, .p99_ns = s.p99_ns, .p999_ns = s.p999_ns,
+        .max_ns = s.max_ns, .mean_ns = s.mean_ns,
+        .hw_missing = s.hw_missing, .clock_skew = s.clock_skew,
+    };
+    return 0;
+}
+
+void ibv_mlx5_qp_trace_reset(struct ibv_qp *qp)
+{
+    rdma_qp_trace_reset(verbs_shim_qp(qp));
+}
+
+int ibv_mlx5_qp_set_control(struct ibv_qp *qp, uint32_t max_bytes)
+{
+    rdma_qp *rqp = verbs_shim_qp(qp);
+    return rqp ? -rdma_qp_set_control(rqp, max_bytes) : EINVAL;
+}
+
+uint64_t ibv_mlx5_qp_control_refused(struct ibv_qp *qp)
+{
+    return rdma_qp_control_refused(verbs_shim_qp(qp));
+}
+
+int ibv_mlx5_cq_credits(struct ibv_cq *cq, struct ibv_mlx5_cq_credits *out)
+{
+    if (!cq || !cq->priv || !out) return EINVAL;
+    struct rdma_cq_credit_stats s;
+    int rc = rdma_cq_credit_query((rdma_cq *)cq->priv, &s);
+    if (rc) return -rc;
+    *out = (struct ibv_mlx5_cq_credits){
+        .depth = s.depth, .attached = s.attached,
+        .overcommitted = s.overcommitted, .mode = s.mode,
+        .outstanding = s.outstanding, .high_water = s.high_water,
+        .stalls = s.stalls,
+    };
     return 0;
 }
 

@@ -13,8 +13,10 @@
 #include "MlxUCIO.h"
 #include "MlxWQE.hpp"
 #include "MlxServiceMatch.h"
+#include "rdma_lat_hist.h"
 
 #include <stdlib.h>
+#include <mach/mach_time.h>
 #include <os/lock.h>
 #include <string.h>
 #include <stdio.h>
@@ -22,7 +24,11 @@
 #include <limits.h>
 #include <stddef.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <sys/mman.h>
+#include <dispatch/dispatch.h>
 #include <IOKit/IOKitLib.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOCFPlugIn.h>
 
 #define SHIM_LOG(fmt, ...)  fprintf(stderr, "librdma_shim: " fmt "\n", ##__VA_ARGS__)
@@ -122,11 +128,91 @@ struct rdma_device {
      * process-local table is the whole scope of the problem. */
     struct rdma_bf_reg bf_regs[RDMA_BF_REG_SLOTS];
     os_unfair_lock     bf_table_lock;
+    /* Set once the driver behind this client is gone. The UAR pages are
+     * windows into the card's BAR; after the DEXT dies or the card moves,
+     * a store through them lands on a dead or reassigned PCIe window, which
+     * Apple silicon reports as a kernel panic (LLC bus error), not a SIGBUS. */
+    int                dead;
+    io_object_t        death_note;
+    uint8_t            uar_fenced[MLX_CLIENT_MAX_UAR];
+    /* Per-WR tracing. The card's clock mapped onto the host's: the latest
+     * (ticks, host) pair and the measured rate between the last two samples.
+     * The timer that refreshes it runs only while a QP of this device is
+     * traced, so an untraced client never makes the query. */
+    rdma_trace_sink    trace_sink;
+    void              *trace_ctx;
+    os_unfair_lock     clock_lock;
+    int                clock_valid;
+    uint64_t           clock_ticks;
+    uint64_t           clock_host_ns;
+    double             clock_ns_per_tick;
+    dispatch_source_t  clock_timer;
 };
+
+static inline int rdma_dev_dead(const rdma_device *dev)
+{
+    return __atomic_load_n(&dev->dead, __ATOMIC_ACQUIRE);
+}
+
+static void rdma_trace_clock_stop(rdma_device *dev);
 
 static inline void rdma_stat_add(uint64_t *counter, uint64_t value)
 {
     __atomic_fetch_add(counter, value, __ATOMIC_RELAXED);
+}
+
+/* Environment switches read on the post and poll paths. getenv() takes libc's
+ * process-wide environment lock and scans the whole environment with strncmp
+ * on every call: two lookups measured 98 ns at 63 variables and 183 ns at 123,
+ * and a profile of a busy-polling client put 77% of ibv_poll_cq in the one
+ * lookup rdma_poll_cq made per call, with every polling thread queued on that
+ * one lock. They are read once per process; changing them later in a running
+ * client has no effect, which matches how every other MELONDMA_* switch behaves. */
+struct rdma_post_env {
+    uint32_t post_chunk;    /* MELONDMA_POST_BATCH=16 shrinks the batch from 64 */
+    int      debug_wqe;     /* MELONDMA_DEBUG_WQE: dump each posted WQE */
+    int      debug_post;    /* MELONDMA_DEBUG_POST: log slow-path posts */
+    int      direct_cq;     /* MELONDMA_DIRECT_CQ=0 forces kernel polling */
+    int      trace_wr;      /* MELONDMA_TRACE_WR=1 traces every QP */
+    int      cq_credits;    /* MELONDMA_CQ_CREDITS: 0 off, 1 observe, 2 strict */
+};
+
+enum { RDMA_CQ_CREDITS_OFF = 0, RDMA_CQ_CREDITS_OBSERVE = 1,
+       RDMA_CQ_CREDITS_STRICT = 2 };
+
+static const struct rdma_post_env *rdma_post_env(void)
+{
+    static struct rdma_post_env env;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *batch = getenv("MELONDMA_POST_BATCH");
+        env.post_chunk = batch && strcmp(batch, "16") == 0 ? 16 : 64;
+        env.debug_wqe = getenv("MELONDMA_DEBUG_WQE") != NULL;
+        env.debug_post = getenv("MELONDMA_DEBUG_POST") != NULL;
+        const char *direct_cq = getenv("MELONDMA_DIRECT_CQ");
+        env.direct_cq = !direct_cq || strcmp(direct_cq, "0") != 0;
+        const char *trace = getenv("MELONDMA_TRACE_WR");
+        env.trace_wr = trace && strcmp(trace, "0") != 0;
+        const char *credits = getenv("MELONDMA_CQ_CREDITS");
+        env.cq_credits = !credits ? RDMA_CQ_CREDITS_OFF :
+                         strcmp(credits, "strict") == 0 ? RDMA_CQ_CREDITS_STRICT :
+                         strcmp(credits, "observe") == 0 ||
+                         strcmp(credits, "1") == 0 ? RDMA_CQ_CREDITS_OBSERVE :
+                                                     RDMA_CQ_CREDITS_OFF;
+    });
+    return &env;
+}
+
+/* Host time in nanoseconds from mach_absolute_time ticks. The post path
+ * stores raw ticks, which is the cheapest clock read there is; conversion
+ * waits until a completion is being accounted. */
+static inline uint64_t rdma_mach_to_ns(uint64_t ticks)
+{
+    static mach_timebase_info_data_t tb;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mach_timebase_info(&tb); });
+    return tb.numer == tb.denom ? ticks :
+           (uint64_t)((__uint128_t)ticks * tb.numer / tb.denom);
 }
 
 static inline int rdma_env_default_on(const char *name)
@@ -159,7 +245,28 @@ struct rdma_cq {
     uint32_t     db_record_offset;
     uint8_t     *db_rec;        /* resolved doorbell record */
     uint32_t     depth;
+    /* Credits. attached is the summed capacity of the queues completing here,
+     * maintained at QP create and destroy. outstanding is WQEs posted and not
+     * yet reclaimed, kept only under MELONDMA_CQ_CREDITS; QPs fold their own
+     * head/tail movement into it (rdma_qp_credit_sync), so a post made outside
+     * the public entry points is picked up at the next sync rather than lost. */
+    uint32_t     attached;
+    int64_t      outstanding;
+    uint64_t     high_water;
+    uint64_t     credit_stalls;
     struct rdma_cq *next;
+};
+
+/* A traced QP's state. Post stamps are mach ticks per ring slot; a slot's
+ * stamp is cleared when its completion is accounted, so a slot later filled
+ * by a path that does not stamp (the driver-encoded UMR) reads zero instead of
+ * an old time. */
+struct rdma_qp_trace {
+    uint64_t *sq_post;
+    uint64_t *rq_post;
+    uint64_t  hw_missing;
+    uint64_t  clock_skew;
+    struct rdma_lat_hist hist[RDMA_TRACE_CLASSES][RDMA_TRACE_METRICS];
 };
 
 struct rdma_qp {
@@ -221,6 +328,18 @@ struct rdma_qp {
     uint64_t    *rq_sge_addr;  /* first recv SGE addr per slot, for scatter-to-CQE */
     uint8_t      wqe_template[3][8][64]; /* SEND/WRITE/READ x CE/fence/solicit */
     uint8_t      wqe_template_valid[3];
+    rdma_cq     *send_cq;
+    rdma_cq     *recv_cq;
+    struct rdma_qp_trace *trace;   /* NULL unless traced */
+    /* Control class: non-zero refuses any WR carrying more payload. */
+    uint32_t     control_max_bytes;
+    uint64_t     control_refused;
+    /* Head and tail values already folded into the CQs' outstanding counts.
+     * Posting and polling may run on different threads, so the fold takes
+     * its own lock; it runs only under MELONDMA_CQ_CREDITS. */
+    os_unfair_lock credit_lock;
+    uint64_t     credit_sq_head, credit_sq_tail;
+    uint64_t     credit_rq_head, credit_rq_tail;
     struct rdma_qp *next;
     struct rdma_qp *hash_next;
 };
@@ -251,7 +370,7 @@ static void *rdma_map_pool_page(rdma_device *dev, uint32_t kind,
 
 static void *rdma_uar_slot(rdma_device *dev, uint32_t slot)
 {
-    if (!dev || slot >= MLX_CLIENT_MAX_UAR) return NULL;
+    if (!dev || slot >= MLX_CLIENT_MAX_UAR || rdma_dev_dead(dev)) return NULL;
     if (!dev->uar_map[slot])
         dev->uar_map[slot] = rdma_map_pool_page(dev, kMlxUCMemKindUar, slot,
                                                 dev->uar_map_size,
@@ -276,7 +395,7 @@ static void *rdma_db_page(rdma_device *dev, uint32_t page)
 static int rdma_blue_flame_post(rdma_qp *qp, const void *wqe, uint32_t bytes)
 {
     if (!qp || !wqe || bytes <= sizeof(uint64_t) || (bytes & 63u) ||
-        !qp->bf_buf_size || bytes > qp->bf_buf_size)
+        !qp->bf_buf_size || bytes > qp->bf_buf_size || rdma_dev_dead(qp->dev))
         return 0;
     const uint8_t *src = (const uint8_t *)wqe;
     /* The private and shared cases are written out separately on purpose. A QP
@@ -317,6 +436,7 @@ static void rdma_ring_send_doorbell(rdma_qp *qp, uint64_t doorbell)
 {
     /* Same split as the blue-flame post above, and for the same reason: a QP
      * that owns its register pays nothing for the fact that sharing exists. */
+    if (rdma_dev_dead(qp->dev)) return;
     if (!qp->bf_lock) {
         *(volatile uint64_t *)(qp->bf_reg + qp->bf_toggle) = doorbell;
         /* The barrier has to match the mapping, and the mapping follows blue
@@ -404,7 +524,7 @@ static rdma_cq *rdma_find_cq_token(rdma_device *dev, uint32_t token)
 }
 
 /* Publish the QP producer/consumer shadow state into the per-QP DB-record
- * slot (docs/shared-page-fast-path.md).  Hardware doorbell records occupy the
+ * slot.  Hardware doorbell records occupy the
  * first 8 bytes; the shadow state starts at MLX_QP_SHADOW_OFFSET and is read
  * by the DEXT once the trusted fast path is enabled.  Writing it is always
  * safe: the rest of the 128-byte slot is otherwise zeroed and unused. */
@@ -546,6 +666,109 @@ find_service(const char *name)
     return found;
 }
 
+/* True when [addr, addr+size) is still one IOKit-tagged mapping. The fence
+ * only overwrites a range it can prove is still the BAR window: if the kernel
+ * already tore the mapping down, the addresses may belong to someone else. */
+static int rdma_range_is_iokit_mapping(void *addr, size_t size)
+{
+    mach_vm_address_t start = (mach_vm_address_t)(uintptr_t)addr;
+    mach_vm_size_t len = 0;
+    vm_region_extended_info_data_t info;
+    mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+    mach_port_t object = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &start, &len, VM_REGION_EXTENDED_INFO,
+                       (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS)
+        return 0;
+    if (object != MACH_PORT_NULL)
+        mach_port_deallocate(mach_task_self(), object);
+    const mach_vm_address_t want = (mach_vm_address_t)(uintptr_t)addr;
+    return start <= want && want + size <= start + len &&
+           info.user_tag == VM_MEMORY_IOKIT;
+}
+
+void rdma_device_fence(rdma_device *dev)
+{
+    if (!dev || __atomic_exchange_n(&dev->dead, 1, __ATOMIC_ACQ_REL)) return;
+    /* Posts that already passed the dead check may still be storing. Swap
+     * each UAR window for ordinary memory in one step, so a late blue-flame
+     * or doorbell store lands in RAM instead of on the PCIe fabric. */
+    uint32_t fenced = 0;
+    for (uint32_t i = 0; i < MLX_CLIENT_MAX_UAR; i++) {
+        void *page = dev->uar_map[i];
+        if (!page || !dev->uar_map_size) continue;
+        if (!rdma_range_is_iokit_mapping(page, dev->uar_map_size)) continue;
+        void *ram = mmap(page, dev->uar_map_size, PROT_READ | PROT_WRITE,
+                         MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (ram == MAP_FAILED) {
+            SHIM_LOG("fence: could not replace UAR slot %u at %p (errno %d)",
+                     i, page, errno);
+            continue;
+        }
+        dev->uar_fenced[i] = 1;
+        fenced++;
+    }
+    SHIM_LOG("device %s: driver gone, %u UAR window(s) fenced, posts now fail with ENODEV",
+             dev->name[0] ? dev->name : "mlx5_0", fenced);
+}
+
+int rdma_device_alive(const rdma_device *dev)
+{
+    return dev && !rdma_dev_dead(dev);
+}
+
+/* One notification port for the process, delivering on a private serial
+ * queue: clients need no run loop, and closing a device can wait out a
+ * callback in flight by a dispatch_sync on the same queue. */
+static dispatch_queue_t     g_death_queue;
+static IONotificationPortRef g_death_port;
+
+static void rdma_death_setup(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_death_queue = dispatch_queue_create("com.melondma.shim.death",
+                                              DISPATCH_QUEUE_SERIAL);
+        g_death_port = IONotificationPortCreate(kIOMainPortDefault);
+        if (g_death_port && g_death_queue)
+            IONotificationPortSetDispatchQueue(g_death_port, g_death_queue);
+    });
+}
+
+static void rdma_service_interest(void *refcon, io_service_t service,
+                                  natural_t type, void *argument)
+{
+    (void)service; (void)argument;
+    if (type == kIOMessageServiceIsTerminated)
+        rdma_device_fence((rdma_device *)refcon);
+}
+
+static void rdma_watch_service(rdma_device *dev, io_service_t svc)
+{
+    rdma_death_setup();
+    if (!g_death_port) {
+        SHIM_LOG("death notification unavailable: driver restarts will not be detected");
+        return;
+    }
+    kern_return_t kr = IOServiceAddInterestNotification(
+        g_death_port, svc, kIOGeneralInterest, rdma_service_interest, dev,
+        &dev->death_note);
+    if (kr != KERN_SUCCESS) {
+        dev->death_note = IO_OBJECT_NULL;
+        SHIM_LOG("IOServiceAddInterestNotification failed: 0x%x", kr);
+    }
+}
+
+static void rdma_unwatch_service(rdma_device *dev)
+{
+    if (!dev->death_note) return;
+    /* Releasing on the delivery queue guarantees no callback is still
+     * running with this device as its refcon once we free it. */
+    dispatch_sync(g_death_queue, ^{
+        IOObjectRelease(dev->death_note);
+        dev->death_note = IO_OBJECT_NULL;
+    });
+}
+
 rdma_device *rdma_open_device(void)
 {
     return rdma_open_device_by_name(NULL);
@@ -558,20 +781,23 @@ rdma_device *rdma_open_device_by_name(const char *name)
     rdma_device *dev = (rdma_device *)calloc(1, sizeof(*dev));
     if (!dev) { IOObjectRelease(svc); return NULL; }
     kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &dev->conn);
-    IOObjectRelease(svc);
     if (kr != kIOReturnSuccess) {
+        IOObjectRelease(svc);
         if (kr == kIOReturnError)
             SHIM_LOG("IOServiceOpen failed: 0x%x (DEXT NewUserClient/Create failed)", kr);
         else
             SHIM_LOG("IOServiceOpen failed: 0x%x (access or DEXT user-client failure)", kr);
         free(dev); return NULL;
     }
+    rdma_watch_service(dev, svc);
+    IOObjectRelease(svc);
     if (name) strlcpy(dev->name, name, sizeof(dev->name));
     struct rdma_abi_attr abi = {};
     if (rdma_query_abi(dev, &abi) != 0 ||
         (abi.features & (RDMA_FEATURE_RC | RDMA_FEATURE_ROCE_V2)) !=
         (RDMA_FEATURE_RC | RDMA_FEATURE_ROCE_V2)) {
         SHIM_LOG("DEXT lacks compatible RoCEv2 RC ABI");
+        rdma_unwatch_service(dev);
         IOServiceClose(dev->conn);
         free(dev);
         return NULL;
@@ -583,6 +809,9 @@ rdma_device *rdma_open_device_by_name(const char *name)
 void rdma_close_device(rdma_device *dev)
 {
     if (!dev) return;
+    if (rdma_post_env()->trace_wr) rdma_trace_report(dev);
+    rdma_trace_clock_stop(dev);
+    rdma_unwatch_service(dev);
     rdma_unmap_fast_path(dev);
     if (dev->conn) IOServiceClose(dev->conn);
     free(dev);
@@ -703,10 +932,16 @@ void rdma_unmap_fast_path(rdma_device *dev)
     if (!dev) return;
     for (uint32_t i = 0; i < MLX_CLIENT_MAX_UAR; i++) {
         if (!dev->uar_map[i]) continue;
-        (void)IOConnectUnmapMemory(
-            dev->conn, MLX_UC_MEM_TYPE(kMlxUCMemKindUar, i),
-            mach_task_self(), (mach_vm_address_t)dev->uar_map[i]);
+        /* A fenced slot is anonymous memory now. Leave it allocated: the
+         * kernel may still hold an IOMemoryMap for this range and deallocate
+         * it when the connection closes, and that must not hit an address a
+         * later allocation reused. At most one UAR page per slot is leaked. */
+        if (!dev->uar_fenced[i])
+            (void)IOConnectUnmapMemory(
+                dev->conn, MLX_UC_MEM_TYPE(kMlxUCMemKindUar, i),
+                mach_task_self(), (mach_vm_address_t)dev->uar_map[i]);
         dev->uar_map[i] = NULL;
+        dev->uar_fenced[i] = 0;
     }
     for (uint32_t i = 0; i < MLX_CLIENT_MAX_DB_PAGES; i++) {
         if (!dev->db_map[i]) continue;
@@ -783,7 +1018,7 @@ int rdma_query_runtime(rdma_device *dev, struct rdma_runtime_status *status)
     if (kr != kIOReturnSuccess) return -EIO;
     if (size != sizeof(raw) || raw.version != MLX_RUNTIME_VERSION || raw.size != size)
         return -EPROTO;
-    _Static_assert(sizeof(*status) == sizeof(raw), "runtime v1 layout");
+    _Static_assert(sizeof(*status) == sizeof(raw), "runtime v4 layout");
     memcpy(status, &raw, sizeof(raw));
     return 0;
 }
@@ -1262,6 +1497,48 @@ int rdma_query_hca_clock(rdma_device *dev, struct rdma_hca_clock *clock)
     return 0;
 }
 
+int rdma_query_link_state(rdma_device *dev, struct rdma_link_state *link)
+{
+    if (!dev || !link) return -EINVAL;
+    struct mlx_link_state_resp resp = {};
+    size_t out = sizeof(resp);
+    kern_return_t kr = IOConnectCallStructMethod(
+        dev->conn, kMlxUCMethodQueryLinkState, NULL, 0, &resp, &out);
+    if (kr == kIOReturnUnsupported || kr == kIOReturnBadArgument) return -ENOTSUP;
+    if (kr != kIOReturnSuccess || out != sizeof(resp)) return -EIO;
+    *link = (struct rdma_link_state){
+        .port = resp.port, .state = resp.state,
+        .down_events = resp.downEvents, .up_events = resp.upEvents,
+        .down_since_ns = resp.downSinceNs, .last_outage_ns = resp.lastOutageNs,
+        .longest_outage_ns = resp.longestOutageNs,
+        .last_change_ns = resp.lastChangeNs,
+    };
+    return 0;
+}
+
+int rdma_query_temperature(rdma_device *dev, struct rdma_temperature *t)
+{
+    if (!dev || !t) return -EINVAL;
+    struct mlx_temperature_resp resp = {};
+    size_t out = sizeof(resp);
+    kern_return_t kr = IOConnectCallStructMethod(
+        dev->conn, kMlxUCMethodQueryTemperature, NULL, 0, &resp, &out);
+    if (kr == kIOReturnUnsupported || kr == kIOReturnBadArgument) return -ENOTSUP;
+    if (kr != kIOReturnSuccess || out != sizeof(resp)) return -EIO;
+    memset(t, 0, sizeof(*t));
+    t->sensor_count = resp.sensorCount;
+    t->flags = resp.flags;
+    t->temp_milli_c = resp.tempMilliC;
+    t->max_milli_c = resp.maxMilliC;
+    t->threshold_hi_milli_c = resp.thresholdHiMilliC;
+    t->threshold_lo_milli_c = resp.thresholdLoMilliC;
+    t->warn_events = resp.warnEvents;
+    t->last_warn_ns = resp.lastWarnNs;
+    t->warn_sensors = resp.warnSensors;
+    memcpy(t->name, resp.name, sizeof(resp.name));
+    return 0;
+}
+
 int rdma_query_q_counters(rdma_device *dev, uint32_t counter_set_id, int clear,
                           struct rdma_q_counters *counters)
 {
@@ -1382,6 +1659,7 @@ int rdma_query_port(rdma_device *dev, struct rdma_port_attr *attr)
     attr->active_speed_mbps = resp.activeSpeed;
     attr->link_speed_mbps   = resp.linkSpeedMbps;
     attr->max_mtu        = resp.maxMtu;
+    attr->active_mtu     = resp.activeMtu;
     attr->pause_tx       = resp.pauseTx;
     attr->pause_rx       = resp.pauseRx;
     attr->pfc_tx_mask    = resp.pfcTxMask;
@@ -1617,6 +1895,363 @@ enum {
     RDMA_DIRECT_FALLBACK_DEXT_OWNED = -1003,
 };
 
+/* ---- CQ credits ---- */
+
+static void rdma_credit_fold(rdma_cq *cq, int64_t delta)
+{
+    if (!cq || !delta) return;
+    int64_t now = __atomic_add_fetch(&cq->outstanding, delta, __ATOMIC_RELAXED);
+    if (now <= 0) return;
+    uint64_t cur = __atomic_load_n(&cq->high_water, __ATOMIC_RELAXED);
+    while ((uint64_t)now > cur &&
+           !__atomic_compare_exchange_n(&cq->high_water, &cur, (uint64_t)now, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+/* Fold this QP's head and tail movement since the last fold into its CQs.
+ * Deltas rather than events: a QP reset that rewinds head and tail together
+ * returns exactly what the QP still held, and a post made by a path that
+ * never calls this is counted at the next fold. */
+static void rdma_qp_credit_sync(rdma_qp *qp)
+{
+    os_unfair_lock_lock(&qp->credit_lock);
+    int64_t sq = (int64_t)(qp->sq_head - qp->credit_sq_head) -
+                 (int64_t)(qp->sq_tail - qp->credit_sq_tail);
+    int64_t rq = (int64_t)(qp->rq_head - qp->credit_rq_head) -
+                 (int64_t)(qp->rq_tail - qp->credit_rq_tail);
+    qp->credit_sq_head = qp->sq_head; qp->credit_sq_tail = qp->sq_tail;
+    qp->credit_rq_head = qp->rq_head; qp->credit_rq_tail = qp->rq_tail;
+    os_unfair_lock_unlock(&qp->credit_lock);
+    rdma_credit_fold(qp->send_cq, sq);
+    rdma_credit_fold(qp->recv_cq, rq);
+}
+
+static inline int rdma_credit_admit(rdma_cq *cq, uint32_t n)
+{
+    if (!cq) return 1;
+    int64_t cur = __atomic_load_n(&cq->outstanding, __ATOMIC_RELAXED);
+    if (cur + (int64_t)n <= (int64_t)cq->depth) return 1;
+    __atomic_fetch_add(&cq->credit_stalls, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+int rdma_cq_credit_query(rdma_cq *cq, struct rdma_cq_credit_stats *out)
+{
+    if (!cq || !out) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    out->depth = cq->depth;
+    out->attached = cq->attached;
+    out->overcommitted = cq->attached > cq->depth;
+    out->mode = (uint32_t)rdma_post_env()->cq_credits;
+    int64_t cur = __atomic_load_n(&cq->outstanding, __ATOMIC_RELAXED);
+    out->outstanding = cur > 0 ? (uint64_t)cur : 0;
+    out->high_water = __atomic_load_n(&cq->high_water, __ATOMIC_RELAXED);
+    out->stalls = __atomic_load_n(&cq->credit_stalls, __ATOMIC_RELAXED);
+    return 0;
+}
+
+/* ---- per-WR tracing ---- */
+
+/* One (ticks, host) sample. The rate comes from two samples at least 50 ms
+ * apart, so the 2-3 microseconds of jitter in one read is under 60 ppm of
+ * the interval; the firmware's nominal frequency seeds it until then. The
+ * driver samples the host clock right after the low half of the timer
+ * returns, so the mapping places hardware events late by about one MMIO
+ * return trip: the post->hw / hw->poll split carries that bias, their sum
+ * does not. */
+static void rdma_trace_clock_sample(rdma_device *dev)
+{
+    struct rdma_hca_clock c = {0};
+    if (rdma_dev_dead(dev) || rdma_query_hca_clock(dev, &c) != 0 || !c.ticks)
+        return;
+    os_unfair_lock_lock(&dev->clock_lock);
+    if (dev->clock_ticks && c.ticks > dev->clock_ticks &&
+        c.host_uptime_ns > dev->clock_host_ns + 50000000ull)
+        dev->clock_ns_per_tick = (double)(c.host_uptime_ns - dev->clock_host_ns) /
+                                 (double)(c.ticks - dev->clock_ticks);
+    else if (dev->clock_ns_per_tick <= 0.0 && c.frequency_khz)
+        dev->clock_ns_per_tick = 1e6 / (double)c.frequency_khz;
+    if (!dev->clock_ticks || c.host_uptime_ns > dev->clock_host_ns + 50000000ull) {
+        dev->clock_ticks = c.ticks;
+        dev->clock_host_ns = c.host_uptime_ns;
+    }
+    dev->clock_valid = dev->clock_ns_per_tick > 0.0;
+    os_unfair_lock_unlock(&dev->clock_lock);
+}
+
+static void rdma_trace_clock_start(rdma_device *dev)
+{
+    os_unfair_lock_lock(&dev->clock_lock);
+    if (dev->clock_timer) {
+        os_unfair_lock_unlock(&dev->clock_lock);
+        return;
+    }
+    dispatch_source_t timer = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dev->clock_timer = timer;
+    os_unfair_lock_unlock(&dev->clock_lock);
+    if (!timer) return;
+    rdma_trace_clock_sample(dev);
+    dispatch_source_set_timer(timer,
+        dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC),
+        200 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{ rdma_trace_clock_sample(dev); });
+    dispatch_resume(timer);
+}
+
+/* Cancel and wait: a sample may be running on the global queue, and the
+ * device is freed right after this returns. */
+static void rdma_trace_clock_stop(rdma_device *dev)
+{
+    os_unfair_lock_lock(&dev->clock_lock);
+    dispatch_source_t timer = dev->clock_timer;
+    dev->clock_timer = NULL;
+    os_unfair_lock_unlock(&dev->clock_lock);
+    if (!timer) return;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_source_set_cancel_handler(timer, ^{ dispatch_semaphore_signal(done); });
+    dispatch_source_cancel(timer);
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    dispatch_release(done);
+    dispatch_release(timer);
+}
+
+static uint64_t rdma_trace_hw_to_host(rdma_device *dev, uint64_t ticks)
+{
+    os_unfair_lock_lock(&dev->clock_lock);
+    const int valid = dev->clock_valid;
+    const uint64_t t0 = dev->clock_ticks, h0 = dev->clock_host_ns;
+    const double rate = dev->clock_ns_per_tick;
+    os_unfair_lock_unlock(&dev->clock_lock);
+    if (!valid) return 0;
+    double host = (double)h0 + (double)(int64_t)(ticks - t0) * rate;
+    return host > 0.0 ? (uint64_t)host : 0;
+}
+
+static uint32_t rdma_trace_class_of(uint32_t wc_opcode)
+{
+    switch (wc_opcode) {
+    case RDMA_WC_RDMA_WRITE: return RDMA_TRACE_WRITE;
+    case RDMA_WC_RDMA_READ:  return RDMA_TRACE_READ;
+    case RDMA_WC_COMP_SWAP:
+    case RDMA_WC_FETCH_ADD:  return RDMA_TRACE_ATOMIC;
+    case RDMA_WC_RECV:       return RDMA_TRACE_RECV;
+    default:                 return RDMA_TRACE_SEND;
+    }
+}
+
+/* Account one decoded completion. `e` is NULL for an error CQE, whose
+ * timestamp bytes are not a timestamp. The hardware time is clamped into the
+ * post..poll window rather than dropped when calibration puts it outside, so
+ * a fast poller does not lose exactly its fastest samples; clock_skew says
+ * how often that happened. */
+static void rdma_trace_completion(rdma_qp *qp,
+                                  const volatile struct MlxCqe64 *e,
+                                  const struct rdma_wc *wc, uint32_t idx,
+                                  int is_recv, uint64_t *now_ticks)
+{
+    struct rdma_qp_trace *t = qp->trace;
+    uint64_t *slot = is_recv ? &t->rq_post[idx] : &t->sq_post[idx];
+    const uint64_t post_ticks = *slot;
+    *slot = 0;
+    if (!*now_ticks) *now_ticks = mach_absolute_time();
+    const uint32_t cls = rdma_trace_class_of(wc->opcode);
+    const uint64_t post_ns = post_ticks ? rdma_mach_to_ns(post_ticks) : 0;
+    const uint64_t poll_ns = rdma_mach_to_ns(*now_ticks);
+    uint64_t hw_ticks = 0, hw_ns = 0;
+    if (e) {
+        hw_ticks = ((uint64_t)__builtin_bswap32(e->timestamp_h) << 32) |
+                   __builtin_bswap32(e->timestamp_l);
+        if (!hw_ticks)
+            __atomic_fetch_add(&t->hw_missing, 1, __ATOMIC_RELAXED);
+        else
+            hw_ns = rdma_trace_hw_to_host(qp->dev, hw_ticks);
+    }
+    if (wc->status == RDMA_WC_SUCCESS) {
+        struct rdma_lat_hist *h = t->hist[cls];
+        if (post_ns && poll_ns >= post_ns)
+            rdma_lat_hist_record(&h[RDMA_TRACE_POST_TO_POLL], poll_ns - post_ns);
+        if (hw_ns) {
+            uint64_t hw = hw_ns;
+            if (hw > poll_ns || (post_ns && hw < post_ns)) {
+                __atomic_fetch_add(&t->clock_skew, 1, __ATOMIC_RELAXED);
+                if (hw > poll_ns) hw = poll_ns;
+                if (post_ns && hw < post_ns) hw = post_ns;
+            }
+            if (post_ns)
+                rdma_lat_hist_record(&h[RDMA_TRACE_POST_TO_HW], hw - post_ns);
+            rdma_lat_hist_record(&h[RDMA_TRACE_HW_TO_POLL], poll_ns - hw);
+        }
+    }
+    rdma_trace_sink sink = qp->dev->trace_sink;
+    if (sink) {
+        struct rdma_trace_event ev = {
+            .wr_id = wc->wr_id, .qp_num = qp->hw_qpn, .cls = cls,
+            .status = wc->status, .byte_len = wc->byte_len,
+            .post_ns = post_ns, .hw_ns = hw_ns, .poll_ns = poll_ns,
+            .hw_ticks = hw_ticks,
+        };
+        sink(qp->dev->trace_ctx, &ev);
+    }
+}
+
+int rdma_qp_trace_enable(rdma_qp *qp, int enable)
+{
+    if (!qp) return -EINVAL;
+    if (!enable) {
+        struct rdma_qp_trace *t = qp->trace;
+        qp->trace = NULL;
+        if (t) { free(t->sq_post); free(t->rq_post); free(t); }
+        return 0;
+    }
+    if (qp->trace) return 0;
+    struct rdma_qp_trace *t = calloc(1, sizeof(*t));
+    if (!t) return -ENOMEM;
+    t->sq_post = calloc(qp->sq_size ? qp->sq_size : 1, sizeof(*t->sq_post));
+    t->rq_post = calloc(qp->rq_size ? qp->rq_size : 1, sizeof(*t->rq_post));
+    if (!t->sq_post || !t->rq_post) {
+        free(t->sq_post); free(t->rq_post); free(t);
+        return -ENOMEM;
+    }
+    for (uint32_t c = 0; c < RDMA_TRACE_CLASSES; c++)
+        for (uint32_t m = 0; m < RDMA_TRACE_METRICS; m++)
+            rdma_lat_hist_init(&t->hist[c][m]);
+    __atomic_store_n(&qp->trace, t, __ATOMIC_RELEASE);
+    rdma_trace_clock_start(qp->dev);
+    return 0;
+}
+
+void rdma_qp_trace_reset(rdma_qp *qp)
+{
+    if (!qp || !qp->trace) return;
+    for (uint32_t c = 0; c < RDMA_TRACE_CLASSES; c++)
+        for (uint32_t m = 0; m < RDMA_TRACE_METRICS; m++)
+            rdma_lat_hist_init(&qp->trace->hist[c][m]);
+    qp->trace->hw_missing = 0;
+    qp->trace->clock_skew = 0;
+}
+
+int rdma_qp_trace_summary(rdma_qp *qp, uint32_t cls, uint32_t metric,
+                          struct rdma_trace_summary *out)
+{
+    if (!qp || !out || cls >= RDMA_TRACE_CLASSES || metric >= RDMA_TRACE_METRICS)
+        return -EINVAL;
+    if (!qp->trace) return -ENOENT;
+    const struct rdma_lat_hist *h = &qp->trace->hist[cls][metric];
+    memset(out, 0, sizeof(*out));
+    out->count = __atomic_load_n(&h->count, __ATOMIC_RELAXED);
+    out->hw_missing = __atomic_load_n(&qp->trace->hw_missing, __ATOMIC_RELAXED);
+    out->clock_skew = __atomic_load_n(&qp->trace->clock_skew, __ATOMIC_RELAXED);
+    if (!out->count) return 0;
+    out->min_ns = h->min_ns;
+    out->max_ns = h->max_ns;
+    out->mean_ns = h->sum_ns / out->count;
+    out->p50_ns = rdma_lat_hist_quantile(h, 0.50);
+    out->p90_ns = rdma_lat_hist_quantile(h, 0.90);
+    out->p99_ns = rdma_lat_hist_quantile(h, 0.99);
+    out->p999_ns = rdma_lat_hist_quantile(h, 0.999);
+    return 0;
+}
+
+void rdma_trace_set_sink(rdma_device *dev, rdma_trace_sink sink, void *ctx)
+{
+    if (!dev) return;
+    dev->trace_ctx = ctx;
+    __atomic_store_n(&dev->trace_sink, sink, __ATOMIC_RELEASE);
+}
+
+static void rdma_trace_report_qp(rdma_qp *qp)
+{
+    static const char *const cls_name[RDMA_TRACE_CLASSES] = {
+        "SEND", "WRITE", "READ", "ATOMIC", "RECV" };
+    static const char *const metric_name[RDMA_TRACE_METRICS] = {
+        "post->poll", "post->hw", "hw->poll" };
+    if (!qp || !qp->trace) return;
+    int any = 0;
+    for (uint32_t c = 0; c < RDMA_TRACE_CLASSES; c++) {
+        for (uint32_t m = 0; m < RDMA_TRACE_METRICS; m++) {
+            struct rdma_trace_summary s;
+            if (rdma_qp_trace_summary(qp, c, m, &s) || !s.count) continue;
+            any = 1;
+            SHIM_LOG("trace QP 0x%x %-6s %-10s n=%llu min=%.2f p50=%.2f p90=%.2f "
+                     "p99=%.2f p99.9=%.2f max=%.2f mean=%.2f us",
+                     qp->hw_qpn, cls_name[c], metric_name[m],
+                     (unsigned long long)s.count, s.min_ns / 1e3, s.p50_ns / 1e3,
+                     s.p90_ns / 1e3, s.p99_ns / 1e3, s.p999_ns / 1e3,
+                     s.max_ns / 1e3, s.mean_ns / 1e3);
+        }
+    }
+    if (any || qp->trace->hw_missing || qp->trace->clock_skew)
+        SHIM_LOG("trace QP 0x%x hw_timestamp_missing=%llu clock_skew_clamped=%llu",
+                 qp->hw_qpn, (unsigned long long)qp->trace->hw_missing,
+                 (unsigned long long)qp->trace->clock_skew);
+}
+
+void rdma_trace_report(rdma_device *dev)
+{
+    if (!dev) return;
+    for (rdma_qp *qp = dev->qps; qp; qp = qp->next)
+        rdma_trace_report_qp(qp);
+}
+
+/* ---- control class ---- */
+
+int rdma_qp_set_control(rdma_qp *qp, uint32_t max_bytes)
+{
+    if (!qp) return -EINVAL;
+    qp->control_max_bytes = max_bytes;
+    return 0;
+}
+
+uint64_t rdma_qp_control_refused(const rdma_qp *qp)
+{
+    return qp ? __atomic_load_n(&qp->control_refused, __ATOMIC_RELAXED) : 0;
+}
+
+/* Checks made before a post takes the QP lock. Both are a single predicted
+ * branch for a QP that is neither control-class nor under strict credits. */
+static int rdma_post_admit(rdma_qp *qp, rdma_cq *cq, uint64_t bytes, uint32_t wqes)
+{
+    if (__builtin_expect(qp->control_max_bytes != 0, 0) &&
+        bytes > qp->control_max_bytes) {
+        __atomic_fetch_add(&qp->control_refused, 1, __ATOMIC_RELAXED);
+        return -EMSGSIZE;
+    }
+    if (__builtin_expect(rdma_post_env()->cq_credits == RDMA_CQ_CREDITS_STRICT, 0) &&
+        !rdma_credit_admit(cq, wqes))
+        return -EAGAIN;
+    return 0;
+}
+
+/* The largest single payload in a batch: the control limit is per message. */
+static uint64_t rdma_send_wr_max_bytes(const struct rdma_send_wr *wr, uint32_t count)
+{
+    uint64_t worst = 0;
+    for (uint32_t i = 0; wr && i < count; i++) {
+        uint64_t bytes = 0;
+        for (uint32_t s = 0; wr[i].sg_list && s < wr[i].num_sge; s++)
+            bytes += wr[i].sg_list[s].length;
+        if (bytes > worst) worst = bytes;
+    }
+    return worst;
+}
+
+/* After a post, under the QP lock: stamp every slot it filled with the time
+ * the caller entered, and fold the head movement into the CQ credits. */
+static void rdma_post_epilogue(rdma_qp *qp, uint64_t sq_before,
+                               uint64_t rq_before, uint64_t entered)
+{
+    struct rdma_qp_trace *t = qp->trace;
+    if (t && entered) {
+        for (uint64_t h = sq_before; h < qp->sq_head; h++)
+            t->sq_post[h & (qp->sq_size - 1)] = entered;
+        for (uint64_t h = rq_before; h < qp->rq_head; h++)
+            t->rq_post[h & (qp->rq_size - 1)] = entered;
+    }
+    if (rdma_post_env()->cq_credits) rdma_qp_credit_sync(qp);
+}
+
 /* Direct CQ decode: read CQEs from the mapped ring and reconstruct WCs in
  * userspace. Successful and error SEND/RECV/READ/WRITE/ATOMIC CQEs are handled
  * here, which keeps the trusted path independent of DEXT WR metadata. UMR and
@@ -1630,6 +2265,7 @@ static int rdma_poll_cq_direct(rdma_cq *cq, struct rdma_wc *wc, int num)
     int count = 0;
     rdma_qp *touched[MLX_UC_MAX_POLL_WC];
     int ntouched = 0;
+    uint64_t trace_now = 0;   /* one clock read per poll, taken on first use */
     while (count < num) {
         const volatile struct MlxCqe64 *e = &cq->cqe_buf[ci & (depth - 1)];
         uint8_t op_own = e->op_own;
@@ -1680,6 +2316,8 @@ static int rdma_poll_cq_direct(rdma_cq *cq, struct rdma_wc *wc, int num)
             out->vendor_err = ((uint32_t)vendor << 8) | syndrome;
             qp->state = RDMA_QPS_ERR;
         }
+        uint32_t trace_idx = UINT32_MAX;
+        int trace_recv = 0;
 
         if (opcode == MLX_CQE_REQ || opcode == MLX_CQE_REQ_ERR) {
             if (!qp->direct_sq || !qp->sq_wrid || !qp->sq_opcode ||
@@ -1704,6 +2342,8 @@ static int rdma_poll_cq_direct(rdma_cq *cq, struct rdma_wc *wc, int num)
                           : (wrop == RDMA_WR_ATOMIC_CS) ? RDMA_WC_COMP_SWAP
                           : (wrop == RDMA_WR_ATOMIC_FA) ? RDMA_WC_FETCH_ADD
                                                         : RDMA_WC_SEND;
+            /* 0xff is the driver-encoded UMR, which no caller posted. */
+            if (wrop != 0xffu) trace_idx = idx;
             if (!error_cqe &&
                 (wrop == RDMA_WR_ATOMIC_CS || wrop == RDMA_WR_ATOMIC_FA)) {
                 uint64_t result_addr = qp->sq_atomic_result ?
@@ -1740,6 +2380,11 @@ static int rdma_poll_cq_direct(rdma_cq *cq, struct rdma_wc *wc, int num)
                     qp->sq_wrid[retired] = 0;
                     qp->sq_opcode[retired] = 0;
                     if (qp->sq_atomic_result) qp->sq_atomic_result[retired] = 0;
+                    /* An unsignaled WQE never reaches the trace; drop its
+                     * stamp so the slot cannot lend it to a later one. The
+                     * signaled slot itself is read and cleared below. */
+                    if (qp->trace && retired != trace_idx)
+                        qp->trace->sq_post[retired] = 0;
                     old_tail += span ? span : 1;
                 }
             }
@@ -1759,6 +2404,8 @@ static int rdma_poll_cq_direct(rdma_cq *cq, struct rdma_wc *wc, int num)
             uint32_t idx = counter & (qp->rq_size - 1);
             out->wr_id = qp->rq_wrid[idx];
             out->opcode = RDMA_WC_RECV;
+            trace_idx = idx;
+            trace_recv = 1;
             if (!error_cqe &&
                 (opcode == MLX_CQE_RESP_WR_IMM ||
                  opcode == MLX_CQE_RESP_SEND_IMM)) {
@@ -1780,6 +2427,9 @@ static int rdma_poll_cq_direct(rdma_cq *cq, struct rdma_wc *wc, int num)
             if (done > qp->rq_head) done -= 0x10000ULL;
             if (done + 1 > qp->rq_tail) qp->rq_tail = done + 1;
         }
+        if (__builtin_expect(qp->trace != NULL, 0) && trace_idx != UINT32_MAX)
+            rdma_trace_completion(qp, error_cqe ? NULL : e, out, trace_idx,
+                                  trace_recv, &trace_now);
         ci++;
         count++;
         if (error_cqe)
@@ -1792,7 +2442,9 @@ static int rdma_poll_cq_direct(rdma_cq *cq, struct rdma_wc *wc, int num)
         /* Publish completion tails into the isolated shadow page. Trusted
          * fast-path DEXT state is harvested only on control/diagnostic paths;
          * the validated compatibility mode keeps the legacy sync call. */
+        const int credits = rdma_post_env()->cq_credits;
         for (int t = 0; t < ntouched; t++) {
+            if (credits) rdma_qp_credit_sync(touched[t]);
             rdma_qp_publish_shadow_maybe(touched[t],
                 RDMA_QP_SHADOW_SQ_TAIL | RDMA_QP_SHADOW_RQ_TAIL);
             if (!touched[t]->trusted_fast_path &&
@@ -1807,8 +2459,7 @@ static int rdma_poll_cq_direct(rdma_cq *cq, struct rdma_wc *wc, int num)
 int rdma_poll_cq(rdma_cq *cq, struct rdma_wc *wc, int num)
 {
     if (!cq || !wc || num <= 0) return -EINVAL;
-    const int direct_requested = rdma_env_default_on("MELONDMA_DIRECT_CQ") &&
-                                 !cq->kernel_poll_only;
+    const int direct_requested = rdma_post_env()->direct_cq && !cq->kernel_poll_only;
     if (cq->cqe_buf && direct_requested) {
         rdma_stat_add(&cq->dev->stats.direct_poll_calls, 1);
         int n = rdma_poll_cq_direct(cq, wc, num);
@@ -1884,6 +2535,7 @@ int rdma_poll_cq(rdma_cq *cq, struct rdma_wc *wc, int num)
                                 resp.wc[i].wqeCounter;
                 if (done > qp->rq_head) done -= 0x10000ULL;
                 if (done + 1 > qp->rq_tail) qp->rq_tail = done + 1;
+                if (rdma_post_env()->cq_credits) rdma_qp_credit_sync(qp);
                 rdma_qp_publish_shadow_maybe(qp, RDMA_QP_SHADOW_RQ_TAIL);
             }
         }
@@ -1934,6 +2586,7 @@ int rdma_poll_cq(rdma_cq *cq, struct rdma_wc *wc, int num)
                         }
                     }
                 }
+                if (rdma_post_env()->cq_credits) rdma_qp_credit_sync(qp);
                 rdma_qp_publish_shadow_maybe(qp, RDMA_QP_SHADOW_SQ_TAIL);
             }
         }
@@ -2013,6 +2666,27 @@ int rdma_sync_qp_tails(rdma_qp *qp, uint64_t sq_tail, uint64_t rq_tail)
 rdma_qp *rdma_create_qp(rdma_pd *pd, const struct rdma_qp_init_attr *init)
 {
     if (!pd || !init || !init->send_cq || !init->recv_cq) return NULL;
+    /* What this QP adds to each CQ's worst case: every SQ slot and, unless it
+     * draws from a shared queue, every RQ slot can complete into it. */
+    const uint32_t add_rq = init->srqn ? 0 : init->cap_rq;
+    const uint64_t send_need = (uint64_t)init->send_cq->attached + init->cap_sq +
+        (init->send_cq == init->recv_cq ? add_rq : 0);
+    const uint64_t recv_need = (uint64_t)init->recv_cq->attached + add_rq;
+    if (rdma_post_env()->cq_credits == RDMA_CQ_CREDITS_STRICT &&
+        (send_need > init->send_cq->depth || recv_need > init->recv_cq->depth)) {
+        if (init->send_cq == init->recv_cq)
+            SHIM_LOG("create_qp refused (MELONDMA_CQ_CREDITS=strict): sq=%u rq=%u "
+                     "would attach %llu to a %u-entry CQ", init->cap_sq, add_rq,
+                     (unsigned long long)send_need, init->send_cq->depth);
+        else
+            SHIM_LOG("create_qp refused (MELONDMA_CQ_CREDITS=strict): sq=%u rq=%u "
+                     "would attach %llu to a %u-entry send CQ, %llu to a %u-entry "
+                     "recv CQ", init->cap_sq, add_rq,
+                     (unsigned long long)send_need, init->send_cq->depth,
+                     (unsigned long long)recv_need, init->recv_cq->depth);
+        errno = ENOSPC;
+        return NULL;
+    }
     struct mlx_create_qp_req req = {};
     req.pd            = pd->pd;
     req.sendCq        = init->send_cq->cq_handle;
@@ -2207,6 +2881,30 @@ rdma_qp *rdma_create_qp(rdma_pd *pd, const struct rdma_qp_init_attr *init)
                  resp.dbRecordOffset, pd->dev->uar_map_size,
                  pd->dev->db_map_size);
     }
+    qp->send_cq = init->send_cq;
+    qp->recv_cq = init->recv_cq;
+    {
+        /* Logged once per CQ, on the QP that tips it over: a CQ whose
+         * attached capacity exceeds its depth can overflow by construction
+         * if the application stops polling, and the overflow takes every QP
+         * on it to ERR. Nothing is refused here outside strict mode; many
+         * consumers size a CQ for what they poll, not for the worst case. */
+        rdma_cq *cqs[2] = { init->send_cq, init->recv_cq };
+        uint32_t adds[2] = { init->cap_sq, add_rq };
+        if (cqs[0] == cqs[1]) { adds[0] += adds[1]; cqs[1] = NULL; }
+        for (int i = 0; i < 2; i++) {
+            if (!cqs[i]) continue;
+            const int was_over = cqs[i]->attached > cqs[i]->depth;
+            cqs[i]->attached += adds[i];
+            if (!was_over && cqs[i]->attached > cqs[i]->depth)
+                SHIM_LOG("CQ[%u] overcommitted: %u queue entries complete into "
+                         "%u CQEs (QP[%u] added %u); it overflows if that many "
+                         "are outstanding at once", cqs[i]->cq_handle,
+                         cqs[i]->attached, cqs[i]->depth, qp->qpn, adds[i]);
+        }
+    }
+    if (rdma_post_env()->trace_wr && rdma_qp_trace_enable(qp, 1) != 0)
+        SHIM_LOG("QP[%u] MELONDMA_TRACE_WR: trace state allocation failed", qp->qpn);
     qp->next = pd->dev->qps;
     pd->dev->qps = qp;
     uint32_t bucket = rdma_qpn_hash(qp->hw_qpn);
@@ -2281,6 +2979,23 @@ int rdma_destroy_qp(rdma_qp *qp)
     cursor = &qp->dev->qpn_buckets[bucket];
     while (*cursor && *cursor != qp) cursor = &(*cursor)->hash_next;
     if (*cursor == qp) *cursor = qp->hash_next;
+    /* Return whatever this QP still holds against its CQs, then its capacity. */
+    if (rdma_post_env()->cq_credits) {
+        rdma_qp_credit_sync(qp);
+        rdma_credit_fold(qp->send_cq,
+            -(int64_t)(qp->credit_sq_head - qp->credit_sq_tail));
+        rdma_credit_fold(qp->recv_cq,
+            -(int64_t)(qp->credit_rq_head - qp->credit_rq_tail));
+    }
+    {
+        const uint32_t rq_cap = qp->srqn ? 0 : qp->rq_size;
+        if (qp->send_cq) qp->send_cq->attached -= qp->sq_size;
+        if (qp->recv_cq) qp->recv_cq->attached -= rq_cap;
+    }
+    if (qp->trace) {
+        if (rdma_post_env()->trace_wr) rdma_trace_report_qp(qp);
+        rdma_qp_trace_enable(qp, 0);
+    }
     free(qp->sq_wrid);
     free(qp->sq_opcode);
     free(qp->sq_span);
@@ -2289,6 +3004,41 @@ int rdma_destroy_qp(rdma_qp *qp)
     free(qp->rq_sge_addr);
     free(qp);
     return 0;
+}
+
+/* After 2RST the card counts WQEs from zero again and the driver has zeroed
+ * its own heads and tails and both rings. A QP the shim posts into directly
+ * has to follow, or the first post after recovery writes slot N, rings the
+ * doorbell for N+1, and the card fetches N+1 zeroed WQEs from slot 0. Mirrors
+ * rdma-core's mlx5_modify_qp: indices to zero and both doorbell-record
+ * counters cleared. Unlike rdma-core this does not scrub the QP's leftover
+ * CQEs from its CQs: drain them before the reset, as every caller of the
+ * recovery path here does. */
+static void rdma_qp_reset_indices(rdma_qp *qp)
+{
+    if (rdma_post_env()->cq_credits) rdma_qp_credit_sync(qp);
+    qp->sq_head = qp->sq_tail = 0;
+    qp->rq_head = qp->rq_tail = 0;
+    if (qp->sq_wrid) memset(qp->sq_wrid, 0, qp->sq_size * sizeof(*qp->sq_wrid));
+    if (qp->sq_opcode) memset(qp->sq_opcode, 0, qp->sq_size);
+    if (qp->sq_span) memset(qp->sq_span, 0, qp->sq_size);
+    if (qp->sq_atomic_result)
+        memset(qp->sq_atomic_result, 0, qp->sq_size * sizeof(*qp->sq_atomic_result));
+    if (qp->rq_wrid) memset(qp->rq_wrid, 0, qp->rq_size * sizeof(*qp->rq_wrid));
+    if (qp->rq_sge_addr)
+        memset(qp->rq_sge_addr, 0, qp->rq_size * sizeof(*qp->rq_sge_addr));
+    if (qp->trace) {
+        memset(qp->trace->sq_post, 0, qp->sq_size * sizeof(*qp->trace->sq_post));
+        memset(qp->trace->rq_post, 0, qp->rq_size * sizeof(*qp->trace->rq_post));
+    }
+    if (qp->db_rec && (qp->direct_sq || qp->direct_rq)) {
+        volatile uint32_t *db = (volatile uint32_t *)qp->db_rec;
+        db[0] = 0;
+        db[1] = 0;
+        rdma_dma_write_barrier();
+    }
+    rdma_qp_publish_shadow_force(qp);
+    if (rdma_post_env()->cq_credits) rdma_qp_credit_sync(qp);
 }
 
 int rdma_modify_qp(rdma_qp *qp, const struct rdma_qp_attr *attr)
@@ -2322,6 +3072,16 @@ int rdma_modify_qp(rdma_qp *qp, const struct rdma_qp_attr *attr)
     req.sl             = attr->sl;
     kern_return_t kr = IOConnectCallStructMethod(
         qp->dev->conn, kMlxUCMethodModifyQP, &req, sizeof(req), NULL, 0);
+    if (kr == kIOReturnMessageTooLarge) {
+        /* The driver's own answer for a path MTU the port cannot carry. Left
+         * alone, such a QP reaches RTS and fails with RETRY_EXC ~15 s into
+         * its first multi-packet send. */
+        SHIM_LOG("modify_qp %u->%u refused: path_mtu %u B is larger than the "
+                 "port carries (ibv_query_port active_mtu)", attr->cur_state,
+                 attr->new_state,
+                 attr->path_mtu >= 1 && attr->path_mtu <= 5 ? 128u << attr->path_mtu : 0u);
+        return -EMSGSIZE;
+    }
     if (kr != kIOReturnSuccess) {
         /* Collapsing every driver refusal into one errno hides which check
          * fired; the transition that failed is rarely guessable without it. */
@@ -2331,6 +3091,7 @@ int rdma_modify_qp(rdma_qp *qp, const struct rdma_qp_attr *attr)
         return -EIO;
     }
     qp->state = attr->new_state;
+    if (attr->new_state == RDMA_QPS_RESET) rdma_qp_reset_indices(qp);
     return 0;
 }
 
@@ -2637,8 +3398,10 @@ struct rdma_mr *rdma_reg_mr(rdma_pd *pd, void *addr, uint64_t length,
     };
     struct mlx_reg_mr_resp resp = {};
     size_t outsz = sizeof(resp);
+    const uint64_t reg_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     kern_return_t kr = IOConnectCallStructMethod(
         pd->dev->conn, kMlxUCMethodRegMR, &req, sizeof(req), &resp, &outsz);
+    const double reg_ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - reg_t0) / 1e6;
     if (kr != kIOReturnSuccess || outsz != sizeof(resp) || !resp.mrHandle ||
         !resp.lkey || resp.iova != req.startAddr) {
         SHIM_LOG("reg_mr failed: kr=0x%x out=%zu mr=%u lkey=0x%x va=0x%llx expected=0x%llx",
@@ -2669,7 +3432,15 @@ struct rdma_mr *rdma_reg_mr(rdma_pd *pd, void *addr, uint64_t length,
     mr->dev = pd->dev; mr->pd = pd; mr->mr_handle = resp.mrHandle;
     mr->lkey = resp.lkey; mr->rkey = resp.rkey;
     mr->addr = addr; mr->length = length;
-    if (out) { out->mr_handle = resp.mrHandle; out->lkey = resp.lkey; out->rkey = resp.rkey; }
+    if (out) {
+        out->mr_handle = resp.mrHandle; out->lkey = resp.lkey; out->rkey = resp.rkey;
+        out->page_shift = resp.pageShift;
+    }
+    if (getenv("MELONDMA_MR_VERBOSE") && resp.pageShift >= 10)
+        SHIM_LOG("reg_mr ok: %llu MiB described with %u KiB pages (%llu entries) in %.2f ms",
+                 (unsigned long long)(length >> 20), 1u << (resp.pageShift - 10),
+                 (unsigned long long)((length + (1ull << resp.pageShift) - 1) >> resp.pageShift),
+                 reg_ms);
     return mr;
 }
 
@@ -2892,9 +3663,13 @@ int rdma_dereg_mr(struct rdma_mr *mr)
 {
     if (!mr) return -EINVAL;
     uint32_t h = mr->mr_handle;
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     kern_return_t kr = IOConnectCallStructMethod(
         mr->dev->conn, kMlxUCMethodDeregMR,
         &h, sizeof(h), NULL, 0);
+    if (getenv("MELONDMA_MR_VERBOSE"))
+        SHIM_LOG("dereg_mr %llu MiB in %.2f ms", (unsigned long long)(mr->length >> 20),
+                 (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
     if (kr != kIOReturnSuccess) {
         SHIM_LOG("dereg_mr failed: 0x%x", kr);
         return kr == kIOReturnBusy ? -EBUSY : -EIO;
@@ -3012,9 +3787,7 @@ static int rdma_post_send_direct(rdma_qp *qp,
                                  const struct rdma_send_wr *wr,
                                  uint32_t count)
 {
-    uint32_t post_chunk = 64;
-    const char *batch_env = getenv("MELONDMA_POST_BATCH");
-    if (batch_env && strcmp(batch_env, "16") == 0) post_chunk = 16;
+    const uint32_t post_chunk = rdma_post_env()->post_chunk;
     if (!qp || !wr || !qp->direct_sq || !qp->sq_buf ||
         !qp->dev->uar_map[0] || !qp->dev->db_map[0] || !count ||
         count > post_chunk || qp->state != RDMA_QPS_RTS)
@@ -3066,7 +3839,7 @@ static int rdma_post_send_direct(rdma_qp *qp,
         }
     }
 
-    if (getenv("MELONDMA_DEBUG_WQE")) {
+    if (rdma_post_env()->debug_wqe) {
         uint32_t index = (uint32_t)head & (qp->sq_size - 1);
         const uint8_t *dump = (const uint8_t *)qp->sq_buf + index * qp->sq_stride;
         SHIM_LOG("WQE qpn=%u pi=%llu opcode=%u len=%u lkey=0x%x addr=0x%llx flags=0x%x",
@@ -3091,7 +3864,7 @@ static int rdma_post_send_direct(rdma_qp *qp,
         if (kr != kIOReturnSuccess)
             return kr == kIOReturnBusy ? -EAGAIN : -EIO;
     }
-    if (!qp->trusted_fast_path && getenv("MELONDMA_DEBUG_POST"))
+    if (!qp->trusted_fast_path && rdma_post_env()->debug_post)
         SHIM_LOG("QP[%u] direct SQ synchronized count=%u", qp->qpn, count);
 
     rdma_dma_write_barrier();
@@ -3200,7 +3973,7 @@ static int rdma_post_send_direct_sge(rdma_qp *qp,
     rdma_stat_add(&qp->dev->stats.direct_send_batches, 1);
     rdma_stat_add(&qp->dev->stats.direct_send_wrs, 1);
     rdma_stat_add(&qp->dev->stats.direct_doorbells, 1);
-    if (!qp->trusted_fast_path && getenv("MELONDMA_DEBUG_POST"))
+    if (!qp->trusted_fast_path && rdma_post_env()->debug_post)
         SHIM_LOG("QP[%u] direct SQ synchronized SGE count=%u span=%u",
                  qp->qpn, wr->num_sge, span);
     return 0;
@@ -3618,7 +4391,7 @@ static int rdma_post_send_sge_unlocked(rdma_qp *qp, const struct rdma_send_wr *w
     }
     kern_return_t kr = IOConnectCallStructMethod(qp->dev->conn,
         kMlxUCMethodPostSendSge, &req, sizeof(req), NULL, 0);
-    if (kr != kIOReturnSuccess && getenv("MELONDMA_DEBUG_POST"))
+    if (kr != kIOReturnSuccess && rdma_post_env()->debug_post)
         SHIM_LOG("post_send_sge failed kr=0x%x qpn=%u opcode=%u lkey=0x%x addr=0x%llx len=%u",
                  kr, qp->qpn, wr->opcode, wr->sg_list[0].lkey,
                  (unsigned long long)wr->sg_list[0].addr, wr->sg_list[0].length);
@@ -3639,14 +4412,28 @@ static int rdma_post_recv_batch_unlocked(rdma_qp *qp, const struct rdma_recv_wr 
  * entirely for a caller that opted out. Entry points that delegate to another
  * entry point, rdma_post_send and rdma_post_recv, are deliberately not wrapped
  * so a post takes the lock exactly once. */
+/* Runs one posting body under the QP lock (unless the caller opted out) and
+ * the post epilogue after it. The trace stamp is the time the caller entered,
+ * so post->poll includes the post itself, which is what the caller waits. */
+#define RDMA_POST_LOCKED(qp, call) do {                                      \
+    const int locked_ = (qp)->post_serialize;                                \
+    if (locked_) os_unfair_lock_lock(&(qp)->post_lock);                      \
+    const uint64_t sq0_ = (qp)->sq_head, rq0_ = (qp)->rq_head;               \
+    const uint64_t t0_ = (qp)->trace ? mach_absolute_time() : 0;             \
+    const int rc_ = (call);                                                  \
+    if (__builtin_expect((qp)->trace != NULL || rdma_post_env()->cq_credits, 0)) \
+        rdma_post_epilogue((qp), sq0_, rq0_, t0_);                           \
+    if (locked_) os_unfair_lock_unlock(&(qp)->post_lock);                    \
+    return rc_;                                                              \
+} while (0)
+
 int rdma_post_local_inv(rdma_qp *qp, uint64_t wr_id, uint32_t rkey)
 {
     if (!qp) return -EINVAL;
-    if (!qp->post_serialize) return rdma_post_local_inv_unlocked(qp, wr_id, rkey);
-    os_unfair_lock_lock(&qp->post_lock);
-    int rc = rdma_post_local_inv_unlocked(qp, wr_id, rkey);
-    os_unfair_lock_unlock(&qp->post_lock);
-    return rc;
+    if (rdma_dev_dead(qp->dev)) return -ENODEV;
+    int rc = rdma_post_admit(qp, qp->send_cq, 0, 1);
+    if (rc) return rc;
+    RDMA_POST_LOCKED(qp, rdma_post_local_inv_unlocked(qp, wr_id, rkey));
 }
 
 int rdma_post_send_inline(rdma_qp *qp, uint64_t wr_id, uint32_t opcode,
@@ -3655,11 +4442,10 @@ int rdma_post_send_inline(rdma_qp *qp, uint64_t wr_id, uint32_t opcode,
                           uint32_t imm_data, uint32_t send_flags)
 {
     if (!qp) return -EINVAL;
-    if (!qp->post_serialize) return rdma_post_send_inline_unlocked(qp, wr_id, opcode, data, len, remote_addr, rkey, imm_data, send_flags);
-    os_unfair_lock_lock(&qp->post_lock);
-    int rc = rdma_post_send_inline_unlocked(qp, wr_id, opcode, data, len, remote_addr, rkey, imm_data, send_flags);
-    os_unfair_lock_unlock(&qp->post_lock);
-    return rc;
+    if (rdma_dev_dead(qp->dev)) return -ENODEV;
+    int rc = rdma_post_admit(qp, qp->send_cq, len, 1);
+    if (rc) return rc;
+    RDMA_POST_LOCKED(qp, rdma_post_send_inline_unlocked(qp, wr_id, opcode, data, len, remote_addr, rkey, imm_data, send_flags));
 }
 
 int rdma_post_send_atomic(rdma_qp *qp, uint64_t wr_id, uint32_t opcode,
@@ -3669,53 +4455,51 @@ int rdma_post_send_atomic(rdma_qp *qp, uint64_t wr_id, uint32_t opcode,
                           uint32_t send_flags)
 {
     if (!qp) return -EINVAL;
-    if (!qp->post_serialize) return rdma_post_send_atomic_unlocked(qp, wr_id, opcode, remote_addr, rkey, compare, swap_add, result_addr, result_lkey, send_flags);
-    os_unfair_lock_lock(&qp->post_lock);
-    int rc = rdma_post_send_atomic_unlocked(qp, wr_id, opcode, remote_addr, rkey, compare, swap_add, result_addr, result_lkey, send_flags);
-    os_unfair_lock_unlock(&qp->post_lock);
-    return rc;
+    if (rdma_dev_dead(qp->dev)) return -ENODEV;
+    int rc = rdma_post_admit(qp, qp->send_cq, sizeof(uint64_t), 1);
+    if (rc) return rc;
+    RDMA_POST_LOCKED(qp, rdma_post_send_atomic_unlocked(qp, wr_id, opcode, remote_addr, rkey, compare, swap_add, result_addr, result_lkey, send_flags));
 }
 
 int rdma_post_send_sge(rdma_qp *qp, const struct rdma_send_wr *wr)
 {
     if (!qp) return -EINVAL;
-    if (!qp->post_serialize) return rdma_post_send_sge_unlocked(qp, wr);
-    os_unfair_lock_lock(&qp->post_lock);
-    int rc = rdma_post_send_sge_unlocked(qp, wr);
-    os_unfair_lock_unlock(&qp->post_lock);
-    return rc;
+    if (rdma_dev_dead(qp->dev)) return -ENODEV;
+    int rc = rdma_post_admit(qp, qp->send_cq,
+                             qp->control_max_bytes ? rdma_send_wr_max_bytes(wr, 1) : 0, 1);
+    if (rc) return rc;
+    RDMA_POST_LOCKED(qp, rdma_post_send_sge_unlocked(qp, wr));
 }
 
 int rdma_post_send_batch(rdma_qp *qp, const struct rdma_send_wr *wr,
                          uint32_t count)
 {
     if (!qp) return -EINVAL;
-    if (!qp->post_serialize) return rdma_post_send_batch_unlocked(qp, wr, count);
-    os_unfair_lock_lock(&qp->post_lock);
-    int rc = rdma_post_send_batch_unlocked(qp, wr, count);
-    os_unfair_lock_unlock(&qp->post_lock);
-    return rc;
+    if (rdma_dev_dead(qp->dev)) return -ENODEV;
+    int rc = rdma_post_admit(qp, qp->send_cq,
+                             qp->control_max_bytes ? rdma_send_wr_max_bytes(wr, count) : 0,
+                             count);
+    if (rc) return rc;
+    RDMA_POST_LOCKED(qp, rdma_post_send_batch_unlocked(qp, wr, count));
 }
 
 int rdma_post_recv_sge(rdma_qp *qp, const struct rdma_recv_wr *wr)
 {
     if (!qp) return -EINVAL;
-    if (!qp->post_serialize) return rdma_post_recv_sge_unlocked(qp, wr);
-    os_unfair_lock_lock(&qp->post_lock);
-    int rc = rdma_post_recv_sge_unlocked(qp, wr);
-    os_unfair_lock_unlock(&qp->post_lock);
-    return rc;
+    if (rdma_dev_dead(qp->dev)) return -ENODEV;
+    int rc = rdma_post_admit(qp, qp->recv_cq, 0, 1);
+    if (rc) return rc;
+    RDMA_POST_LOCKED(qp, rdma_post_recv_sge_unlocked(qp, wr));
 }
 
 int rdma_post_recv_batch(rdma_qp *qp, const struct rdma_recv_wr *wr,
                          uint32_t count)
 {
     if (!qp) return -EINVAL;
-    if (!qp->post_serialize) return rdma_post_recv_batch_unlocked(qp, wr, count);
-    os_unfair_lock_lock(&qp->post_lock);
-    int rc = rdma_post_recv_batch_unlocked(qp, wr, count);
-    os_unfair_lock_unlock(&qp->post_lock);
-    return rc;
+    if (rdma_dev_dead(qp->dev)) return -ENODEV;
+    int rc = rdma_post_admit(qp, qp->recv_cq, 0, count);
+    if (rc) return rc;
+    RDMA_POST_LOCKED(qp, rdma_post_recv_batch_unlocked(qp, wr, count));
 }
 
 int rdma_post_send(rdma_qp *qp, const struct rdma_send_wr *wr)
@@ -3741,9 +4525,7 @@ static int rdma_post_send_batch_unlocked(rdma_qp *qp, const struct rdma_send_wr 
         return 0;
     }
     if (qp->direct_sq) {
-        uint32_t post_chunk = 64;
-        const char *batch_env = getenv("MELONDMA_POST_BATCH");
-        if (batch_env && strcmp(batch_env, "16") == 0) post_chunk = 16;
+        const uint32_t post_chunk = rdma_post_env()->post_chunk;
         for (uint32_t base = 0; base < count; base += post_chunk) {
             uint32_t chunk = count - base;
             if (chunk > post_chunk) chunk = post_chunk;
@@ -3781,7 +4563,7 @@ static int rdma_post_send_batch_unlocked(rdma_qp *qp, const struct rdma_send_wr 
             }
             req.wr[i].sendFlags = wr[index].send_flags;
         }
-        if (getenv("MELONDMA_DEBUG_WQE")) {
+        if (rdma_post_env()->debug_wqe) {
             SHIM_LOG("WQE(kernel-mediated) qpn=%u count=%u opcode=%u len=%u "
                      "lkey=0x%x addr=0x%llx raddr=0x%llx rkey=0x%x flags=0x%x",
                      qp->qpn, chunk, req.wr[0].opcode, req.wr[0].sge.length,
@@ -3793,7 +4575,7 @@ static int rdma_post_send_batch_unlocked(rdma_qp *qp, const struct rdma_send_wr 
             qp->dev->conn, kMlxUCMethodPostSendBatch,
             &req, sizeof(req), NULL, 0);
         if (kr != kIOReturnSuccess) {
-            if (getenv("MELONDMA_DEBUG_WQE"))
+            if (rdma_post_env()->debug_wqe)
                 SHIM_LOG("WQE(kernel-mediated) qpn=%u FAILED kr=0x%x", qp->qpn, kr);
             return kr == kIOReturnBusy ? -EAGAIN : -EIO;
         }

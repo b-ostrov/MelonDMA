@@ -161,6 +161,16 @@ struct ibv_mlx5_runtime {
     uint64_t quarantine_bytes, quarantine_objects;
     uint64_t irq_completion_eqes, timer_completion_eqes, last_completion_irq_ns;
     uint32_t quarantined, bme_fenced, completion_eq_ready, completion_irq_proven;
+    /* Why DMA was quarantined ('MRTO', 'ASYN', 'P2DB', 'CEQ'/'EQD' + eqn) and
+     * when, so a device that answers queries but refuses every new object can
+     * say so itself; a DEXT's log is not readable on every machine. */
+    uint32_t quarantine_reason;
+    uint32_t last_cmd_timeout_opcode;
+    uint32_t page_requests_seen;
+    uint32_t pages_granted;
+    uint32_t last_mr_failure;   /* stage << 24 | kern_return */
+    uint32_t rsvd1;
+    uint64_t quarantine_at_ns;
 };
 struct ibv_context;
 int ibv_mlx5_query_runtime(struct ibv_context *, void *, size_t);
@@ -773,6 +783,42 @@ int ibv_poll_cq(struct ibv_cq *cq, int num_entries, struct ibv_wc *wc);
  * enabled, the first poller becomes the debug owner and poll_cq skips its
  * mutex. A poll from another thread fails instead of silently racing. */
 int ibv_mlx5_set_single_threaded(struct ibv_cq *cq, int enable);
+
+/* Per-work-request tracing (rdma_qp_trace_* in librdma_shim.h, where the
+ * three intervals are described). MELONDMA_TRACE_WR=1 enables it for every
+ * QP and prints the summaries to stderr at teardown; these are for a caller
+ * that wants the numbers itself. Classes and metrics share the shim's
+ * numbering. */
+enum {
+    IBV_MLX5_TRACE_SEND = 0, IBV_MLX5_TRACE_WRITE = 1, IBV_MLX5_TRACE_READ = 2,
+    IBV_MLX5_TRACE_ATOMIC = 3, IBV_MLX5_TRACE_RECV = 4,
+};
+enum {
+    IBV_MLX5_TRACE_POST_TO_POLL = 0, IBV_MLX5_TRACE_POST_TO_HW = 1,
+    IBV_MLX5_TRACE_HW_TO_POLL = 2,
+};
+struct ibv_mlx5_trace_summary {
+    uint64_t count;
+    uint64_t min_ns, p50_ns, p90_ns, p99_ns, p999_ns, max_ns, mean_ns;
+    uint64_t hw_missing, clock_skew;
+};
+int ibv_mlx5_qp_trace(struct ibv_qp *qp, int enable);
+int ibv_mlx5_qp_trace_summary(struct ibv_qp *qp, uint32_t cls, uint32_t metric,
+                              struct ibv_mlx5_trace_summary *out);
+void ibv_mlx5_qp_trace_reset(struct ibv_qp *qp);
+
+/* Mark a QP as control-class: any WR with more than max_bytes of payload is
+ * refused (EMSGSIZE) so bulk data can never queue ahead of a control message
+ * on it. 0 clears. */
+int ibv_mlx5_qp_set_control(struct ibv_qp *qp, uint32_t max_bytes);
+uint64_t ibv_mlx5_qp_control_refused(struct ibv_qp *qp);
+
+/* CQ credit accounting; see rdma_cq_credit_stats in librdma_shim.h. */
+struct ibv_mlx5_cq_credits {
+    uint32_t depth, attached, overcommitted, mode;
+    uint64_t outstanding, high_water, stalls;
+};
+int ibv_mlx5_cq_credits(struct ibv_cq *cq, struct ibv_mlx5_cq_credits *out);
 const char *ibv_wc_status_str(enum ibv_wc_status status);
 
 /* ---- Surface required by stock rdma-core consumers -------------------------

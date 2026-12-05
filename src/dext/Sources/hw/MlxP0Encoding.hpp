@@ -50,7 +50,7 @@ enum MlxMrAccessFlags {
 
 /* mlx5 QPC atomic_mode (0x48c) values: 0=NONE, 1=IB_COMP (standard 8-byte
  * RoCEv2 FETCH_ADD/CMP_SWAP), 3=8B (extended). Matches mlx5_ifc.h
- * MLX5_ATOMIC_MODE_*. The Linux mlx5_ib falls back to IB_COMP when the card
+ * MLX5_ATOMIC_MODE_*. Linux mlx5_ib falls back to IB_COMP when the card
  * lacks extended atomics (ConnectX-4 Lx). */
 #define MLX_ATOMIC_MODE_IB_COMP 1u
 #define MLX_ATOMIC_MODE_8B 3u
@@ -395,6 +395,78 @@ mlxEncodeCreateMkey(void *input, size_t capacity, const uint64_t *pages,
         mlxSetBits(in, 0x880 + i * 64, 64, pages[i]);
     if (inputSize)
         *inputSize = size;
+    return true;
+}
+
+/* Free (unbacked) MTT mkey — the host-MTT large-MR shape. CREATE_MKEY leaves
+ * it in the hardware "free" state with no translation table; a later UMR WQE
+ * writes the MTT from host memory and clears the free bit. This keeps the
+ * 61440-entry PAS list for a 240 MiB MR out of the command mailbox entirely,
+ * which is what the inline path could not do without the firmware asserting
+ * once several such mkeys were live (CMDT quarantine). No inline klm_pas_mtt
+ * and no translations_octword_actual_size: those belong to the populate path
+ * and the UMR path respectively. */
+static inline bool
+mlxEncodeCreateMkeyFreeMtt(void *input, size_t capacity, uint64_t startAddress,
+                           uint64_t length, uint32_t accessFlags, uint32_t pd,
+                           uint8_t keyVariant, uint32_t pageShift,
+                           uint32_t mttOctwords, uint32_t *inputSize)
+{
+    if (!input || capacity < MLX_CREATE_MKEY_FIXED_BYTES || !length ||
+        !keyVariant || (accessFlags & ~MLX_MR_ACCESS_SUPPORTED) ||
+        pd > 0xffffff || pageShift < MLX_MTT_PAGE_SHIFT || pageShift > 63 ||
+        !mttOctwords)
+        return false;
+    uint8_t *in = static_cast<uint8_t *>(input);
+    memset(in, 0, MLX_CREATE_MKEY_FIXED_BYTES);
+    uint8_t *mkc = in + MLX_CREATE_MKEY_MKC_BIT_OFFSET / 8;
+    mlxSetBits(mkc, 0x01, 1, 1);              /* free — unbacked until UMR */
+    mlxSetBits(mkc, 0x11, 1, !!(accessFlags & MLX_MR_ACCESS_REMOTE_ATOMIC));
+    mlxSetBits(mkc, 0x12, 1, !!(accessFlags & MLX_MR_ACCESS_REMOTE_WRITE));
+    mlxSetBits(mkc, 0x13, 1, !!(accessFlags & MLX_MR_ACCESS_REMOTE_READ));
+    mlxSetBits(mkc, 0x14, 1, !!(accessFlags & MLX_MR_ACCESS_LOCAL_WRITE));
+    mlxSetBits(mkc, 0x15, 1, 1);              /* local read */
+    mlxSetBits(mkc, 0x16, 2, 1);              /* access_mode_1_0 = MTT */
+    mlxSetBits(mkc, 0x10, 1, 1);              /* umr_en */
+    mlxSetBits(mkc, 0x20, 24, 0xffffff);      /* unrestricted QPN */
+    mlxSetBits(mkc, 0x38, 8, keyVariant);
+    mlxSetBits(mkc, 0x60, 1, 0);              /* finite length */
+    mlxSetBits(mkc, 0x68, 24, pd);
+    mlxSetBits(mkc, 0x80, 64, startAddress);
+    mlxSetBits(mkc, 0xc0, 64, length);
+    mlxSetBits(mkc, 0x1a0, 32, mttOctwords);  /* translations_octword_size */
+    mlxSetBits(mkc, 0x1da, 6, pageShift);     /* log_page_size */
+    if (inputSize)
+        *inputSize = MLX_CREATE_MKEY_FIXED_BYTES;
+    return true;
+}
+
+/* Physical-address (PA) mkey — the "local DMA lkey" the UMR WQE's data
+ * segment carries so firmware can read an MTT straight from its DMA address
+ * without an intervening mkey translation. Mirrors mlx5_ib_get_dma_mr:
+ * access_mode=PA (0), length64=1 (covers 2^64), no PAS. */
+static inline bool
+mlxEncodeCreateMkeyPa(void *input, size_t capacity, uint32_t accessFlags,
+                      uint32_t pd, uint8_t keyVariant, uint32_t *inputSize)
+{
+    if (!input || capacity < MLX_CREATE_MKEY_FIXED_BYTES || !keyVariant ||
+        (accessFlags & ~MLX_MR_ACCESS_SUPPORTED) || pd > 0xffffff)
+        return false;
+    uint8_t *in = static_cast<uint8_t *>(input);
+    memset(in, 0, MLX_CREATE_MKEY_FIXED_BYTES);
+    uint8_t *mkc = in + MLX_CREATE_MKEY_MKC_BIT_OFFSET / 8;
+    mlxSetBits(mkc, 0x11, 1, !!(accessFlags & MLX_MR_ACCESS_REMOTE_ATOMIC));
+    mlxSetBits(mkc, 0x12, 1, !!(accessFlags & MLX_MR_ACCESS_REMOTE_WRITE));
+    mlxSetBits(mkc, 0x13, 1, !!(accessFlags & MLX_MR_ACCESS_REMOTE_READ));
+    mlxSetBits(mkc, 0x14, 1, !!(accessFlags & MLX_MR_ACCESS_LOCAL_WRITE));
+    mlxSetBits(mkc, 0x15, 1, 1);              /* local read */
+    /* access_mode stays 0 = PA (the natural zero value). */
+    mlxSetBits(mkc, 0x20, 24, 0xffffff);      /* unrestricted QPN */
+    mlxSetBits(mkc, 0x38, 8, keyVariant);
+    mlxSetBits(mkc, 0x60, 1, 1);              /* length64 — 2^64 region */
+    mlxSetBits(mkc, 0x68, 24, pd);
+    if (inputSize)
+        *inputSize = MLX_CREATE_MKEY_FIXED_BYTES;
     return true;
 }
 
